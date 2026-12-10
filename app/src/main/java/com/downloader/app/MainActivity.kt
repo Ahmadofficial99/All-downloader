@@ -19,7 +19,12 @@ import androidx.appcompat.app.AppCompatActivity
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -96,9 +101,9 @@ class MainActivity : AppCompatActivity() {
                 YoutubeDL.getInstance().init(this)
                 FFmpeg.getInstance().init(this)
                 runOnUiThread { statusText.text = "Updating engine..." }
-try {
-    YoutubeDL.getInstance().updateYoutubeDL(this, YoutubeDL.UpdateChannel.NIGHTLY)
-} catch (_: Exception) {}
+                try {
+                    YoutubeDL.getInstance().updateYoutubeDL(this, YoutubeDL.UpdateChannel.NIGHTLY)
+                } catch (_: Exception) {}
                 engineReady = true
                 runOnUiThread {
                     downloadButton.isEnabled = true
@@ -122,6 +127,7 @@ try {
         }
 
         val selectedQuality = qualitySpinner.selectedItem.toString()
+        val isAudio = selectedQuality == "Audio Only (MP3)"
         isDownloading = true
         downloadButton.isEnabled = false
         downloadButton.text = "Downloading..."
@@ -133,48 +139,28 @@ try {
             tempDir.mkdirs()
 
             try {
-                val request = YoutubeDLRequest(url)
-                request.addOption("-o", "${tempDir.absolutePath}/%(title).70s.%(ext)s")
-                request.addOption("--no-playlist")
-request.addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-request.addOption("--extractor-args", "youtube:player_client=android_vr,tv,web_safari")
-request.addOption("--geo-bypass")
-request.addOption("--no-check-certificates")
-                when (selectedQuality) {
-                    "Audio Only (MP3)" -> {
-                        request.addOption("-x")
-                        request.addOption("--audio-format", "mp3")
-                    }
-                    "1080p Full HD" -> {
-                        request.addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best")
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    "720p HD" -> {
-                        request.addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best")
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    "480p" -> {
-                        request.addOption("-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]/best")
-                        request.addOption("--merge-output-format", "mp4")
-                    }
-                    else -> {
-                        request.addOption("-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best")
-                        request.addOption("--merge-output-format", "mp4")
+                var downloadedFile: File? = null
+
+                if (url.contains("tiktok.com", ignoreCase = true)) {
+                    downloadedFile = try {
+                        downloadTikTokViaApi(url, tempDir, isAudio)
+                    } catch (_: Exception) {
+                        null
                     }
                 }
 
-                YoutubeDL.getInstance().execute(request) { progress, etaInSeconds, _ ->
-                    runOnUiThread {
-                        val pct = progress.toInt().coerceIn(0, 100)
-                        progressBar.progress = pct
-                        statusText.text = "Downloading: $pct% (ETA ${etaInSeconds}s)"
+                if (downloadedFile == null) {
+                    downloadedFile = try {
+                        downloadWithYtDlp(url, tempDir, selectedQuality)
+                    } catch (ytErr: Exception) {
+                        if (url.contains("instagram.com", ignoreCase = true) && !isAudio) {
+                            downloadInstagramEmbedFallback(url, tempDir) ?: throw ytErr
+                        } else {
+                            throw ytErr
+                        }
                     }
                 }
 
-                val downloadedFile = tempDir.listFiles()?.firstOrNull { it.isFile }
-                    ?: throw IllegalStateException("No output file produced")
-
-                val isAudio = selectedQuality == "Audio Only (MP3)"
                 saveToPublicDownloads(downloadedFile, isAudio)
 
                 runOnUiThread {
@@ -195,6 +181,165 @@ request.addOption("--no-check-certificates")
                 }
             } finally {
                 tempDir.deleteRecursively()
+            }
+        }
+    }
+
+    private fun downloadTikTokViaApi(url: String, tempDir: File, isAudio: Boolean): File? {
+        runOnUiThread { statusText.text = "Fetching TikTok (No Watermark)..." }
+        val apiUrl = "https://www.tikwm.com/api/?url=${URLEncoder.encode(url, "UTF-8")}&hd=1"
+        val jsonText = httpGetText(apiUrl)
+        val json = JSONObject(jsonText)
+        if (json.optInt("code", -1) != 0) return null
+
+        val data = json.optJSONObject("data") ?: return null
+        val mediaUrl = if (isAudio) {
+            data.optString("music")
+        } else {
+            data.optString("hdplay").ifEmpty { data.optString("play") }
+        }
+        if (mediaUrl.isBlank()) return null
+
+        val ext = if (isAudio) "mp3" else "mp4"
+        val id = data.optString("id", System.currentTimeMillis().toString())
+        val outFile = File(tempDir, "tiktok_${id}.$ext")
+        downloadDirectFile(mediaUrl, outFile)
+        return outFile
+    }
+
+    private fun downloadInstagramEmbedFallback(url: String, tempDir: File): File? {
+        val match = Regex("/(?:reel|p|tv)/([A-Za-z0-9_-]+)").find(url) ?: return null
+        val code = match.groupValues[1]
+        runOnUiThread { statusText.text = "Trying Instagram fallback..." }
+
+        val embedUrl = "https://www.instagram.com/p/$code/embed/captioned/"
+        val html = httpGetText(embedUrl)
+
+        val videoMatch = Regex("\"video_url\":\"(https:[^\"]+)\"").find(html)
+            ?: Regex("<video[^>]+src=\"(https:[^\"]+)\"").find(html)
+            ?: return null
+
+        val rawUrl = videoMatch.groupValues[1]
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("&amp;", "&")
+
+        val outFile = File(tempDir, "instagram_${code}.mp4")
+        downloadDirectFile(rawUrl, outFile)
+        return outFile
+    }
+
+    private fun downloadWithYtDlp(url: String, tempDir: File, selectedQuality: String): File {
+        val isYouTube = url.contains("youtube.com", true) || url.contains("youtu.be", true)
+        val strategies = if (isYouTube) {
+            listOf("android_vr,tv", "web_safari,mweb", "ios")
+        } else {
+            listOf("")
+        }
+
+        var lastError: Exception? = null
+        for ((idx, client) in strategies.withIndex()) {
+            tempDir.listFiles()?.forEach { it.delete() }
+            try {
+                val request = YoutubeDLRequest(url)
+                request.addOption("-o", "${tempDir.absolutePath}/%(title).60s_%(id)s.%(ext)s")
+                request.addOption("--no-playlist")
+                request.addOption("--geo-bypass")
+                request.addOption("--no-check-certificates")
+                request.addOption(
+                    "--user-agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+
+                if (client.isNotEmpty()) {
+                    request.addOption("--extractor-args", "youtube:player_client=$client")
+                }
+
+                when (selectedQuality) {
+                    "Audio Only (MP3)" -> {
+                        request.addOption("-x")
+                        request.addOption("--audio-format", "mp3")
+                    }
+                    "1080p Full HD" -> {
+                        request.addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best")
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    "720p HD" -> {
+                        request.addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best")
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    "480p" -> {
+                        request.addOption("-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]/best")
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    else -> {
+                        val fmt = if (isYouTube && idx == strategies.lastIndex) {
+                            "18/best[ext=mp4]/best"
+                        } else {
+                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                        }
+                        request.addOption("-f", fmt)
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                }
+
+                YoutubeDL.getInstance().execute(request) { progress, etaInSeconds, _ ->
+                    runOnUiThread {
+                        val pct = progress.toInt().coerceIn(0, 100)
+                        progressBar.progress = pct
+                        statusText.text = "Downloading: $pct% (ETA ${etaInSeconds}s)"
+                    }
+                }
+
+                val file = tempDir.listFiles()?.firstOrNull { it.isFile }
+                if (file != null) return file
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("No output file produced")
+    }
+
+    private fun httpGetText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15000
+            readTimeout = 15000
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        conn.inputStream.bufferedReader().use { return it.readText() }
+    }
+
+    private fun downloadDirectFile(fileUrl: String, outFile: File) {
+        val conn = (URL(fileUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20000
+            readTimeout = 30000
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        val total = conn.contentLengthLong
+        var downloaded = 0L
+        conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                val buffer = ByteArray(8192)
+                var read: Int
+                while (input.read(buffer).also { read = it } != -1) {
+                    output.write(buffer, 0, read)
+                    downloaded += read
+                    if (total > 0) {
+                        val pct = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                        runOnUiThread {
+                            progressBar.progress = pct
+                            statusText.text = "Downloading: $pct%"
+                        }
+                    }
+                }
             }
         }
     }
