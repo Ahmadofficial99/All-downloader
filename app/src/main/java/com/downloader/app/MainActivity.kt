@@ -1,5 +1,6 @@
 package com.downloader.app
 
+import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
@@ -8,6 +9,9 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -33,6 +37,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var pasteButton: Button
     private lateinit var qualitySpinner: Spinner
     private lateinit var downloadButton: Button
+    private lateinit var loginButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
 
@@ -56,6 +61,7 @@ class MainActivity : AppCompatActivity() {
         pasteButton = findViewById(R.id.pasteButton)
         qualitySpinner = findViewById(R.id.qualitySpinner)
         downloadButton = findViewById(R.id.downloadButton)
+        loginButton = findViewById(R.id.loginButton)
         progressBar = findViewById(R.id.progressBar)
         statusText = findViewById(R.id.statusText)
 
@@ -77,6 +83,10 @@ class MainActivity : AppCompatActivity() {
 
         downloadButton.setOnClickListener {
             startDownload()
+        }
+
+        loginButton.setOnClickListener {
+            showLoginChooser()
         }
     }
 
@@ -237,7 +247,9 @@ class MainActivity : AppCompatActivity() {
             listOf("")
         }
 
+        val cookiesFile = File(filesDir, "cookies.txt")
         var lastError: Exception? = null
+
         for ((idx, client) in strategies.withIndex()) {
             tempDir.listFiles()?.forEach { it.delete() }
             try {
@@ -251,6 +263,10 @@ class MainActivity : AppCompatActivity() {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 )
 
+                if (cookiesFile.exists() && cookiesFile.length() > 0) {
+                    request.addOption("--cookies", cookiesFile.absolutePath)
+                }
+
                 if (client.isNotEmpty()) {
                     request.addOption("--extractor-args", "youtube:player_client=$client")
                 }
@@ -262,6 +278,180 @@ class MainActivity : AppCompatActivity() {
                     }
                     "1080p Full HD" -> {
                         request.addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best")
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    "720p HD" -> {
+                        request.addOption("-f", "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best")
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    "480p" -> {
+                        request.addOption("-f", "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480]/best")
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                    else -> {
+                        val fmt = if (isYouTube && idx == strategies.lastIndex) {
+                            "18/best[ext=mp4]/best"
+                        } else {
+                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                        }
+                        request.addOption("-f", fmt)
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                }
+
+                YoutubeDL.getInstance().execute(request) { progress, etaInSeconds, _ ->
+                    runOnUiThread {
+                        val pct = progress.toInt().coerceIn(0, 100)
+                        progressBar.progress = pct
+                        statusText.text = "Downloading: $pct% (ETA ${etaInSeconds}s)"
+                    }
+                }
+
+                val file = tempDir.listFiles()?.firstOrNull { it.isFile }
+                if (file != null) return file
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("No output file produced")
+    }
+
+    private fun showLoginChooser() {
+        val sites = arrayOf("Instagram", "TikTok", "YouTube", "Facebook", "X (Twitter)", "Clear Saved Logins")
+        val urls = arrayOf(
+            "https://www.instagram.com/accounts/login/",
+            "https://www.tiktok.com/login",
+            "https://accounts.google.com/",
+            "https://m.facebook.com/login/",
+            "https://x.com/i/flow/login"
+        )
+        val domains = arrayOf(".instagram.com", ".tiktok.com", ".youtube.com", ".facebook.com", ".x.com")
+
+        AlertDialog.Builder(this)
+            .setTitle("Select Platform to Login")
+            .setItems(sites) { _, which ->
+                if (which == 5) {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    File(filesDir, "cookies.txt").delete()
+                    Toast.makeText(this, "Saved logins cleared", Toast.LENGTH_SHORT).show()
+                } else {
+                    openLoginWebView(sites[which], urls[which], domains[which])
+                }
+            }
+            .show()
+    }
+
+    private fun openLoginWebView(title: String, loginUrl: String, cookieDomain: String) {
+        val webView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            webViewClient = WebViewClient()
+            loadUrl(loginUrl)
+        }
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
+
+        AlertDialog.Builder(this)
+            .setTitle("Login to $title")
+            .setView(webView)
+            .setPositiveButton("Save & Close") { _, _ ->
+                CookieManager.getInstance().flush()
+                val raw = CookieManager.getInstance().getCookie(loginUrl).orEmpty()
+                if (raw.isNotBlank()) {
+                    val file = File(filesDir, "cookies.txt")
+                    val existing = if (file.exists()) {
+                        file.readLines().filter { !it.startsWith(cookieDomain) }
+                    } else {
+                        listOf("# Netscape HTTP Cookie File")
+                    }
+                    val newLines = raw.split(";").mapNotNull { part ->
+                        val kv = part.trim().split("=", limit = 2)
+                        if (kv.size == 2) {
+                            "$cookieDomain\tTRUE\t/\tTRUE\t253402300799\t${kv[0].trim()}\t${kv[1].trim()}"
+                        } else {
+                            null
+                        }
+                    }
+                    file.writeText((existing + newLines).joinToString("\n") + "\n")
+                    Toast.makeText(this, "$title login saved!", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun httpGetText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 15000
+            readTimeout = 15000
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        conn.inputStream.bufferedReader().use { return it.readText() }
+    }
+
+    private fun downloadDirectFile(fileUrl: String, outFile: File) {
+        val conn = (URL(fileUrl).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 20000
+            readTimeout = 30000
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        val total = conn.contentLengthLong
+        var downloaded = 0L
+        conn.inputStream.use { input ->
+            FileOutputStream(outFile).use { output ->
+                val buffer = ByteArray(8192)
+                var read: Int
+                while (input.read(buffer).also { read = it } != -1) {
+                    output.write(buffer, 0, read)
+                    downloaded += read
+                    if (total > 0) {
+                        val pct = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                        runOnUiThread {
+                            progressBar.progress = pct
+                            statusText.text = "Downloading: $pct%"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveToPublicDownloads(sourceFile: File, isAudio: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val mimeType = if (isAudio) "audio/mpeg" else "video/mp4"
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/VideoDownloader")
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Failed to create MediaStore entry")
+
+            contentResolver.openOutputStream(uri)?.use { out ->
+                sourceFile.inputStream().use { input ->
+                    input.copyTo(out)
+                }
+            }
+        } else {
+            val downloadsDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "VideoDownloader"
+            )
+            downloadsDir.mkdirs()
+            val dest = File(downloadsDir, sourceFile.name)
+            sourceFile.copyTo(dest, overwrite = true)
+        }
+    }
+}
+ight<=1080]/best")
                         request.addOption("--merge-output-format", "mp4")
                     }
                     "720p HD" -> {
