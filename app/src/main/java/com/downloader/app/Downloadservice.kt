@@ -616,7 +616,7 @@ class DownloadService : Service() {
     private fun downloadWithYtDlp(url: String, tempDir: File, selectedQuality: String, label: String): File {
         val isYouTube = url.contains("youtube.com", true) || url.contains("youtu.be", true)
         val strategies = if (isYouTube) {
-            listOf("android_vr,tv", "web_safari,mweb", "ios")
+            listOf("android_vr", "ios", "web_safari,mweb")
         } else {
             listOf("")
         }
@@ -638,8 +638,10 @@ class DownloadService : Service() {
                 request.addOption("--buffer-size", "64K")
                 request.addOption("--retries", "3")
                 request.addOption("--fragment-retries", "3")
-                request.addOption("--socket-timeout", "15")
+                request.addOption("--socket-timeout", "10")
                 request.addOption("--no-part")
+                request.addOption("--no-warnings")
+                request.addOption("--no-mtime")
                 request.addOption(
                     "--user-agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -650,7 +652,12 @@ class DownloadService : Service() {
                 }
 
                 if (client.isNotEmpty()) {
-                    request.addOption("--extractor-args", "youtube:player_client=$client")
+                    val args = if (client == "android_vr" || client == "ios") {
+                        "youtube:player_client=$client;player_skip=webpage,configs"
+                    } else {
+                        "youtube:player_client=$client"
+                    }
+                    request.addOption("--extractor-args", args)
                 }
 
                 when (selectedQuality) {
@@ -681,13 +688,19 @@ class DownloadService : Service() {
                     }
                 }
 
+                emitProgress(0, "$label — Fetching video info...", forceNotif = true)
                 var lastUiUpdate = 0L
                 YoutubeDL.getInstance().execute(request, "dl_job") { progress, etaInSeconds, _ ->
                     val now = System.currentTimeMillis()
                     if (now - lastUiUpdate >= 150 || progress >= 99f) {
                         lastUiUpdate = now
                         val pct = progress.toInt().coerceIn(0, 100)
-                        emitProgress(pct, "$label — $pct% (ETA ${etaInSeconds}s)")
+                        val msg = if (pct <= 0) {
+                            "$label — Connecting stream..."
+                        } else {
+                            "$label — $pct% (ETA ${etaInSeconds}s)"
+                        }
+                        emitProgress(pct, msg)
                     }
                 }
 
