@@ -9,12 +9,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -342,21 +344,36 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openLoginWebView(title: String, loginUrl: String, cookieDomain: String) {
+        val heightPx = (resources.displayMetrics.heightPixels * 0.65).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, heightPx)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            isFocusable = true
+            isFocusableInTouchMode = true
             webViewClient = WebViewClient()
             loadUrl(loginUrl)
         }
+        container.addView(webView)
+
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Login to $title")
-            .setView(webView)
+            .setView(container)
             .setPositiveButton("Save & Close") { _, _ ->
                 CookieManager.getInstance().flush()
-                val raw = CookieManager.getInstance().getCookie(loginUrl).orEmpty()
+                val domainUrl = "https://www.${cookieDomain.trimStart('.')}/"
+                val raw = listOf(
+                    CookieManager.getInstance().getCookie(loginUrl).orEmpty(),
+                    CookieManager.getInstance().getCookie(domainUrl).orEmpty(),
+                    CookieManager.getInstance().getCookie(webView.url ?: loginUrl).orEmpty()
+                ).filter { it.isNotBlank() }.joinToString("; ")
+
                 if (raw.isNotBlank()) {
                     val file = File(filesDir, "cookies.txt")
                     val existing = if (file.exists()) {
@@ -364,20 +381,27 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         listOf("# Netscape HTTP Cookie File")
                     }
-                    val newLines = raw.split(";").mapNotNull { part ->
+                    val cookieMap = linkedMapOf<String, String>()
+                    raw.split(";").forEach { part ->
                         val kv = part.trim().split("=", limit = 2)
                         if (kv.size == 2) {
-                            "$cookieDomain\tTRUE\t/\tTRUE\t253402300799\t${kv[0].trim()}\t${kv[1].trim()}"
-                        } else {
-                            null
+                            cookieMap[kv[0].trim()] = kv[1].trim()
                         }
+                    }
+                    val newLines = cookieMap.map { (k, v) ->
+                        "$cookieDomain\tTRUE\t/\tTRUE\t253402300799\t$k\t$v"
                     }
                     file.writeText((existing + newLines).joinToString("\n") + "\n")
                     Toast.makeText(this, "$title login saved!", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+
+        dialog.show()
+        dialog.window?.clearFlags(
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        )
     }
 
     private fun httpGetText(urlStr: String): String {
