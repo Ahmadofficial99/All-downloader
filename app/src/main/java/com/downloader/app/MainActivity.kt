@@ -138,6 +138,8 @@ try {
                 request.addOption("--no-playlist")
 request.addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 request.addOption("--extractor-args", "youtube:player_client=android_vr,tv,web_safari")
+request.addOption("--geo-bypass")
+request.addOption("--no-check-certificates")
                 when (selectedQuality) {
                     "Audio Only (MP3)" -> {
                         request.addOption("-x")
