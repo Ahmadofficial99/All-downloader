@@ -95,6 +95,10 @@ class MainActivity : AppCompatActivity() {
             try {
                 YoutubeDL.getInstance().init(this)
                 FFmpeg.getInstance().init(this)
+                runOnUiThread { statusText.text = "Updating engine..." }
+try {
+    YoutubeDL.getInstance().updateYoutubeDL(this, YoutubeDL.UpdateChannel.NIGHTLY)
+} catch (_: Exception) {}
                 engineReady = true
                 runOnUiThread {
                     downloadButton.isEnabled = true
@@ -132,7 +136,8 @@ class MainActivity : AppCompatActivity() {
                 val request = YoutubeDLRequest(url)
                 request.addOption("-o", "${tempDir.absolutePath}/%(title).70s.%(ext)s")
                 request.addOption("--no-playlist")
-
+request.addOption("--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+request.addOption("--extractor-args", "youtube:player_client=android_vr,tv,web_safari")
                 when (selectedQuality) {
                     "Audio Only (MP3)" -> {
                         request.addOption("-x")
