@@ -23,6 +23,7 @@ import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -48,6 +49,40 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private var engineReady = false
     private var lastAutoDetectedClip: String? = null
+
+    private val exportCookiesLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val srcFile = File(filesDir, "cookies.txt")
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                }
+                Toast.makeText(this, "Cookies exported successfully!", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private val importCookiesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                if (text.isNotBlank()) {
+                    File(filesDir, "cookies.txt").writeText(text)
+                    Toast.makeText(this, "Cookies imported successfully!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Selected file is empty.", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "Import failed: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     private val qualities = listOf(
         "Best Quality (MP4)",
@@ -311,6 +346,38 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         navRow.addView(goBtn)
         container.addView(navRow)
 
+        val backupRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val exportBtn = Button(this).apply {
+            text = "Export Cookies"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val importBtn = Button(this).apply {
+            text = "Import Cookies"
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        exportBtn.setOnClickListener {
+            val file = File(filesDir, "cookies.txt")
+            if (!file.exists() || file.length() == 0L) {
+                Toast.makeText(this, "No saved cookies to export yet.", Toast.LENGTH_SHORT).show()
+            } else {
+                exportCookiesLauncher.launch("cookies_backup.txt")
+            }
+        }
+        importBtn.setOnClickListener {
+            importCookiesLauncher.launch(arrayOf("text/plain", "*/*"))
+        }
+        backupRow.addView(exportBtn)
+        backupRow.addView(importBtn)
+        container.addView(backupRow)
+
         val webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, heightPx)
             settings.javaScriptEnabled = true
@@ -353,7 +420,11 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 val currentUrl = webView.url ?: urlBar.text.toString().trim()
                 val host = Uri.parse(currentUrl).host?.removePrefix("www.")?.removePrefix("m.") ?: ""
                 val cookieDomain = if (host.isNotBlank()) ".$host" else ""
-                val raw = CookieManager.getInstance().getCookie(currentUrl).orEmpty()
+                val cm = CookieManager.getInstance()
+                val raw = listOf(currentUrl, "https://$host", "https://www.$host")
+                    .mapNotNull { cm.getCookie(it) }
+                    .filter { it.isNotBlank() }
+                    .joinToString("; ")
 
                 if (raw.isNotBlank() && cookieDomain.isNotBlank()) {
                     val file = File(filesDir, "cookies.txt")
