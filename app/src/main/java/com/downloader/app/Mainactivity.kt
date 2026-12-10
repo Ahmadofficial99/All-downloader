@@ -492,5 +492,19 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         } else {
-            val downloadsDir = File(
-           
+                        @Suppress("DEPRECATION")
+            val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val downloadsDir = File(publicDownloads, "VideoDownloader").apply { mkdirs() }
+            val outFile = File(downloadsDir, sourceFile.name)
+
+            sourceFile.inputStream().use { input ->
+                FileOutputStream(outFile).use { output ->
+                    input.copyTo(output)
+                }
+            }
+
+            @Suppress("DEPRECATION")
+            sendBroadcast(Intent(Intent.ACTION_MEDIA_SCANNER_SCAN_FILE, Uri.fromFile(outFile)))
+        }
+    }
+}
