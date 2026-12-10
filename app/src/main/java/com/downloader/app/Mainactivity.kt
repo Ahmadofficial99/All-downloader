@@ -442,7 +442,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        return downloadedFile
+        return downloadedFile ?: throw IllegalStateException("Download failed")
     }
 
     private fun downloadTikTokViaApi(url: String, tempDir: File, isAudio: Boolean, label: String): File? {
