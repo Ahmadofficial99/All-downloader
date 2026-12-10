@@ -94,6 +94,16 @@
             android:textSize="16sp"
             android:textStyle="bold" />
 
+        <Button
+            android:id="@+id/loginButton"
+            android:layout_width="match_parent"
+            android:layout_height="46dp"
+            android:layout_marginTop="10dp"
+            android:backgroundTint="#1E263B"
+            android:text="Login Account (Insta / TikTok / YT)"
+            android:textColor="#CBD5E1"
+            android:textSize="13sp" />
+
         <ProgressBar
             android:id="@+id/progressBar"
             style="?android:attr/progressBarStyleHorizontal"
@@ -115,4 +125,3 @@
 
     </LinearLayout>
 </ScrollView>
-              
