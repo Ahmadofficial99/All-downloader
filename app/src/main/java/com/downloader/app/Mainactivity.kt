@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -88,7 +89,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         loginButton.setOnClickListener {
-            showLoginChooser()
+            openInAppBrowser()
         }
     }
 
@@ -318,63 +319,82 @@ class MainActivity : AppCompatActivity() {
         throw lastError ?: IllegalStateException("No output file produced")
     }
 
-    private fun showLoginChooser() {
-        val sites = arrayOf("Instagram", "TikTok", "YouTube", "Facebook", "X (Twitter)", "Clear Saved Logins")
-        val urls = arrayOf(
-            "https://www.instagram.com/accounts/login/",
-            "https://www.tiktok.com/login",
-            "https://accounts.google.com/",
-            "https://m.facebook.com/login/",
-            "https://x.com/i/flow/login"
-        )
-        val domains = arrayOf(".instagram.com", ".tiktok.com", ".youtube.com", ".facebook.com", ".x.com")
-
-        AlertDialog.Builder(this)
-            .setTitle("Select Platform to Login")
-            .setItems(sites) { _, which ->
-                if (which == 5) {
-                    CookieManager.getInstance().removeAllCookies(null)
-                    File(filesDir, "cookies.txt").delete()
-                    Toast.makeText(this, "Saved logins cleared", Toast.LENGTH_SHORT).show()
-                } else {
-                    openLoginWebView(sites[which], urls[which], domains[which])
-                }
-            }
-            .show()
-    }
-
-    private fun openLoginWebView(title: String, loginUrl: String, cookieDomain: String) {
-        val heightPx = (resources.displayMetrics.heightPixels * 0.65).toInt()
+    private fun openInAppBrowser() {
+        val heightPx = (resources.displayMetrics.heightPixels * 0.62).toInt()
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            setPadding(16, 12, 16, 0)
         }
+
+        val navRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val urlBar = EditText(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setText("https://www.google.com")
+            hint = "Enter any website URL..."
+            isSingleLine = true
+            textSize = 14f
+        }
+
+        val goBtn = Button(this).apply {
+            text = "Go"
+        }
+
+        navRow.addView(urlBar)
+        navRow.addView(goBtn)
+        container.addView(navRow)
+
         val webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, heightPx)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            settings.userAgentString =
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
             isFocusable = true
             isFocusableInTouchMode = true
-            webViewClient = WebViewClient()
-            loadUrl(loginUrl)
+            webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (!url.isNullOrBlank()) {
+                        urlBar.setText(url)
+                    }
+                }
+            }
+            loadUrl("https://www.google.com")
         }
         container.addView(webView)
+
+        goBtn.setOnClickListener {
+            var target = urlBar.text.toString().trim()
+            if (target.isNotEmpty()) {
+                if (!target.startsWith("http://") && !target.startsWith("https://")) {
+                    target = if (target.contains(".")) "https://$target"
+                    else "https://www.google.com/search?q=${URLEncoder.encode(target, "UTF-8")}"
+                }
+                webView.loadUrl(target)
+            }
+        }
 
         CookieManager.getInstance().setAcceptCookie(true)
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
 
         val dialog = AlertDialog.Builder(this)
-            .setTitle("Login to $title")
+            .setTitle("Browser & Login")
             .setView(container)
-            .setPositiveButton("Save & Close") { _, _ ->
+            .setPositiveButton("Save Cookies") { _, _ ->
                 CookieManager.getInstance().flush()
-                val domainUrl = "https://www.${cookieDomain.trimStart('.')}/"
-                val raw = listOf(
-                    CookieManager.getInstance().getCookie(loginUrl).orEmpty(),
-                    CookieManager.getInstance().getCookie(domainUrl).orEmpty(),
-                    CookieManager.getInstance().getCookie(webView.url ?: loginUrl).orEmpty()
-                ).filter { it.isNotBlank() }.joinToString("; ")
+                val currentUrl = webView.url ?: urlBar.text.toString().trim()
+                val host = Uri.parse(currentUrl).host?.removePrefix("www.")?.removePrefix("m.") ?: ""
+                val cookieDomain = if (host.isNotBlank()) ".$host" else ""
+                val raw = CookieManager.getInstance().getCookie(currentUrl).orEmpty()
 
-                if (raw.isNotBlank()) {
+                if (raw.isNotBlank() && cookieDomain.isNotBlank()) {
                     val file = File(filesDir, "cookies.txt")
                     val existing = if (file.exists()) {
                         file.readLines().filter { !it.startsWith(cookieDomain) }
@@ -392,10 +412,17 @@ class MainActivity : AppCompatActivity() {
                         "$cookieDomain\tTRUE\t/\tTRUE\t253402300799\t$k\t$v"
                     }
                     file.writeText((existing + newLines).joinToString("\n") + "\n")
-                    Toast.makeText(this, "$title login saved!", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Cookies saved for $host!", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "No cookies found on this page.", Toast.LENGTH_SHORT).show()
                 }
             }
-            .setNegativeButton("Cancel", null)
+            .setNeutralButton("Clear All") { _, _ ->
+                CookieManager.getInstance().removeAllCookies(null)
+                File(filesDir, "cookies.txt").delete()
+                Toast.makeText(this, "All saved logins cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
             .create()
 
         dialog.show()
@@ -466,12 +493,4 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             val downloadsDir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
-                "VideoDownloader"
-            )
-            downloadsDir.mkdirs()
-            val dest = File(downloadsDir, sourceFile.name)
-            sourceFile.copyTo(dest, overwrite = true)
-        }
-    }
-}
+           
