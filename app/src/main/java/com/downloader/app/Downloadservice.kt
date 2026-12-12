@@ -8,6 +8,28 @@ import android.app.Service
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.Matrix
+import android.view.Surface
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Environment
@@ -26,10 +48,13 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import kotlin.math.sin
+import kotlin.random.Random
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -58,10 +83,15 @@ class DownloadService : Service() {
 
     companion object {
         const val ACTION_START = "com.downloader.app.ACTION_START"
+        const val ACTION_MAKE_SNOW_VIDEO = "com.downloader.app.ACTION_MAKE_SNOW_VIDEO"
+        const val ACTION_MAKE_M_SHORTS = "com.downloader.app.ACTION_MAKE_M_SHORTS"
         const val ACTION_CANCEL = "com.downloader.app.ACTION_CANCEL"
         const val EXTRA_INPUT = "extra_input"
         const val EXTRA_QUALITY = "extra_quality"
         const val EXTRA_NEXT30 = "extra_next30"
+        const val EXTRA_IMAGE_PATH = "extra_image_path"
+        const val EXTRA_STYLE_INDEX = "extra_style_index"
+        const val EXTRA_MUTE_AUDIO = "extra_mute_audio"
 
         private const val CHANNEL_ID = "video_downloader_channel"
         private const val NOTIF_ID = 1001
@@ -280,6 +310,57 @@ class DownloadService : Service() {
 
                 emitProgress(0, "Starting...", forceNotif = true)
                 runDownloadTask(rawInput, selectedQuality, next30)
+            }
+
+            ACTION_MAKE_SNOW_VIDEO -> {
+                if (isDownloading) return START_NOT_STICKY
+                val songUrl = intent.getStringExtra(EXTRA_INPUT)?.trim().orEmpty()
+                val imagePath = intent.getStringExtra(EXTRA_IMAGE_PATH)?.trim().orEmpty()
+                if (songUrl.isEmpty() || imagePath.isEmpty()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                cancelRequested = false
+                isDownloading = true
+                currentProgress = 0
+                currentStatus = "Preparing Snow Video..."
+
+                val notif = buildProgressNotification("Preparing Snow Video...", 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+
+                emitProgress(0, "Downloading song audio...", forceNotif = true)
+                runSnowVideoTask(songUrl, imagePath)
+            }
+
+            ACTION_MAKE_M_SHORTS -> {
+                if (isDownloading) return START_NOT_STICKY
+                val shortsUrl = intent.getStringExtra(EXTRA_INPUT)?.trim().orEmpty()
+                val styleIdx = intent.getIntExtra(EXTRA_STYLE_INDEX, 0)
+                val muteAudio = intent.getBooleanExtra(EXTRA_MUTE_AUDIO, false)
+                if (shortsUrl.isEmpty()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                cancelRequested = false
+                isDownloading = true
+                currentProgress = 0
+                currentStatus = "Downloading Shorts..."
+
+                val notif = buildProgressNotification("Downloading Shorts...", 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+
+                emitProgress(0, "Downloading Shorts (Best Quality)...", forceNotif = true)
+                runMShortsTask(shortsUrl, styleIdx, muteAudio)
             }
         }
         return START_NOT_STICKY
@@ -1086,4 +1167,686 @@ class DownloadService : Service() {
             sourceFile.copyTo(dest, overwrite = true)
         }
     }
+
+    private fun runSnowVideoTask(songUrl: String, imagePath: String) {
+        workerExecutor.execute {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoDownloader::SnowRender")
+            wakeLock.acquire(60 * 60 * 1000L)
+
+            val tempDir = File(cacheDir, "snow_${System.currentTimeMillis()}")
+            tempDir.mkdirs()
+
+            try {
+                if (!engineInitialized) {
+                    emitProgress(0, "Initializing engine...", forceNotif = true)
+                    YoutubeDL.getInstance().init(applicationContext)
+                    FFmpeg.getInstance().init(applicationContext)
+                    engineInitialized = true
+                }
+
+                val audioDir = File(tempDir, "audio").apply { mkdirs() }
+                val audioFile = downloadAudioM4a(songUrl, audioDir)
+                if (cancelRequested) throw DownloadCancelledException()
+
+                val thumbFile = File(imagePath)
+                if (!thumbFile.exists()) throw IllegalStateException("Thumbnail image not found")
+
+                val outName = "SnowVideo_${System.currentTimeMillis()}.mp4"
+                val outFile = File(tempDir, outName)
+
+                emitProgress(40, "Rendering 720p Snow Video...", forceNotif = true)
+                renderSnowVideo720p(thumbFile, audioFile, outFile)
+                if (cancelRequested) throw DownloadCancelledException()
+
+                emitProgress(99, "Saving to Downloads...", forceNotif = true)
+                saveToPublicDownloads(outFile, isAudio = false)
+                completeTask("Saved 720p Snow Video: $outName", isError = false, progress = 100)
+            } catch (_: DownloadCancelledException) {
+                completeTask("Snow video cancelled.", isError = false, progress = 0)
+            } catch (e: Exception) {
+                completeTask("Error: ${e.message}", isError = true, progress = 0)
+            } finally {
+                tempDir.deleteRecursively()
+                if (wakeLock.isHeld) wakeLock.release()
+            }
+        }
+    }
+
+    private fun downloadAudioM4a(url: String, audioDir: File): File {
+        val isYouTube = url.contains("youtube.com", true) || url.contains("youtu.be", true)
+        val strategies = if (isYouTube) listOf("android_vr", "web_safari,mweb", "ios") else listOf("")
+        val cookiesFile = File(filesDir, "cookies.txt")
+        var lastError: Exception? = null
+
+        for (client in strategies) {
+            if (cancelRequested) throw DownloadCancelledException()
+            audioDir.listFiles()?.forEach { it.delete() }
+            try {
+                val request = YoutubeDLRequest(url)
+                request.addOption("-o", "${audioDir.absolutePath}/song_%(id)s.%(ext)s")
+                request.addOption("--no-playlist")
+                request.addOption("--geo-bypass")
+                request.addOption("--no-check-certificates")
+                request.addOption("--concurrent-fragments", "4")
+                request.addOption("--no-part")
+                request.addOption("--no-warnings")
+                request.addOption("-x")
+                request.addOption("--audio-format", "m4a")
+                request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                request.addOption(
+                    "--user-agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+                val allowCookies = !isYouTube || client.contains("web")
+                if (allowCookies && cookiesFile.exists() && cookiesFile.length() > 0) {
+                    request.addOption("--cookies", cookiesFile.absolutePath)
+                }
+                if (client.isNotEmpty()) {
+                    request.addOption("--extractor-args", "youtube:player_client=$client")
+                }
+
+                var lastUi = 0L
+                YoutubeDL.getInstance().execute(request, "dl_job") { progress, eta, _ ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastUi >= 150 || progress >= 99f) {
+                        lastUi = now
+                        val scaled = (progress.coerceIn(0f, 100f) * 0.40f).toInt()
+                        emitProgress(scaled, "Downloading song audio — ${progress.toInt().coerceIn(0, 100)}% (ETA ${eta}s)")
+                    }
+                }
+                val file = audioDir.listFiles()?.firstOrNull { it.isFile }
+                if (file != null) return file
+            } catch (e: Exception) {
+                if (cancelRequested) throw DownloadCancelledException()
+                lastError = e
+            }
+        }
+        throw lastError ?: IllegalStateException("Could not download song audio")
+    }
+
+    private data class SnowFlake(
+        var x: Float,
+        var y: Float,
+        val radius: Float,
+        val speedY: Float,
+        val swayAmp: Float,
+        val phase: Float,
+        val alpha: Int
+    )
+
+    private fun renderSnowVideo720p(imageFile: File, audioFile: File, outFile: File) {
+        val width = 1280
+        val height = 720
+        val fps = 24
+        val frameDurationUs = 1_000_000L / fps
+
+        val rawBitmap = BitmapFactory.decodeFile(imageFile.absolutePath)
+            ?: throw IllegalStateException("Unable to decode image")
+        val bgBitmap = createCenterCrop720p(rawBitmap, width, height)
+        if (rawBitmap !== bgBitmap) rawBitmap.recycle()
+
+        val audioExtractor = MediaExtractor()
+        audioExtractor.setDataSource(audioFile.absolutePath)
+        var audioTrackIdx = -1
+        var audioFormat: MediaFormat? = null
+        for (i in 0 until audioExtractor.trackCount) {
+            val fmt = audioExtractor.getTrackFormat(i)
+            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (mime.startsWith("audio/")) {
+                audioTrackIdx = i
+                audioFormat = fmt
+                break
+            }
+        }
+        if (audioTrackIdx == -1 || audioFormat == null) {
+            bgBitmap.recycle()
+            audioExtractor.release()
+            throw IllegalStateException("No audio track found in downloaded song")
+        }
+        audioExtractor.selectTrack(audioTrackIdx)
+
+        val durationUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+            audioFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1_000_000L)
+        } else {
+            180_000_000L
+        }
+        val totalFrames = ((durationUs / 1_000_000.0) * fps).toInt().coerceAtLeast(fps)
+
+        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val inputSurface = encoder.createInputSurface()
+        encoder.start()
+
+        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var muxerVideoTrack = -1
+        var muxerAudioTrack = -1
+        var muxerStarted = false
+        var encodedFrameCount = 0L
+        val bufferInfo = MediaCodec.BufferInfo()
+
+        val rng = Random(System.currentTimeMillis())
+        val flakes = Array(110) {
+            SnowFlake(
+                x = rng.nextFloat() * width,
+                y = rng.nextFloat() * height,
+                radius = 1.8f + rng.nextFloat() * 4.5f,
+                speedY = 2.0f + rng.nextFloat() * 4.5f,
+                swayAmp = 0.4f + rng.nextFloat() * 1.4f,
+                phase = rng.nextFloat() * 6.28f,
+                alpha = 110 + rng.nextInt(135)
+            )
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        val dstRect = Rect(0, 0, width, height)
+
+        fun drainEncoder(endOfStream: Boolean) {
+            if (endOfStream) encoder.signalEndOfInputStream()
+            while (true) {
+                val outIndex = encoder.dequeueOutputBuffer(bufferInfo, if (endOfStream) 10_000L else 0L)
+                when {
+                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        if (!endOfStream) break
+                    }
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        if (muxerStarted) throw IllegalStateException("Format changed twice")
+                        muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
+                        muxerAudioTrack = muxer.addTrack(audioFormat)
+                        muxer.start()
+                        muxerStarted = true
+                    }
+                    outIndex >= 0 -> {
+                        val encodedData = encoder.getOutputBuffer(outIndex)
+                        if (encodedData != null && bufferInfo.size > 0) {
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
+                                encodedData.position(bufferInfo.offset)
+                                encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                                bufferInfo.presentationTimeUs = encodedFrameCount * frameDurationUs
+                                muxer.writeSampleData(muxerVideoTrack, encodedData, bufferInfo)
+                                encodedFrameCount++
+                            }
+                        }
+                        encoder.releaseOutputBuffer(outIndex, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    }
+                }
+            }
+        }
+
+        try {
+            var lastUi = 0L
+            for (frame in 0 until totalFrames) {
+                if (cancelRequested) throw DownloadCancelledException()
+                val canvas: Canvas = inputSurface.lockHardwareCanvas()
+                try {
+                    canvas.drawBitmap(bgBitmap, null, dstRect, null)
+                    val tSec = frame / fps.toFloat()
+                    for (flake in flakes) {
+                        flake.y += flake.speedY
+                        flake.x += sin((tSec * 2.0f + flake.phase).toDouble()).toFloat() * flake.swayAmp
+                        if (flake.y > height + 10f) {
+                            flake.y = -10f
+                            flake.x = rng.nextFloat() * width
+                        }
+                        if (flake.x < -10f) flake.x = width + 10f
+                        if (flake.x > width + 10f) flake.x = -10f
+                        paint.alpha = flake.alpha
+                        canvas.drawCircle(flake.x, flake.y, flake.radius, paint)
+                    }
+                } finally {
+                    inputSurface.unlockCanvasAndPost(canvas)
+                }
+                drainEncoder(false)
+
+                val now = System.currentTimeMillis()
+                if (now - lastUi >= 200) {
+                    lastUi = now
+                    val pct = 40 + ((frame * 55) / totalFrames)
+                    emitProgress(pct, "Rendering 720p Snow Video — $pct%")
+                }
+            }
+
+            drainEncoder(true)
+
+            if (muxerStarted && muxerAudioTrack >= 0) {
+                emitProgress(96, "Adding song audio...", forceNotif = true)
+                val audioBuf = ByteBuffer.allocateDirect(256 * 1024)
+                val audioInfo = MediaCodec.BufferInfo()
+                while (true) {
+                    if (cancelRequested) throw DownloadCancelledException()
+                    val sampleSize = audioExtractor.readSampleData(audioBuf, 0)
+                    if (sampleSize < 0) break
+                    audioInfo.offset = 0
+                    audioInfo.size = sampleSize
+                    audioInfo.presentationTimeUs = audioExtractor.sampleTime
+                    audioInfo.flags = audioExtractor.sampleFlags
+                    muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+                    audioExtractor.advance()
+                }
+            }
+        } finally {
+            bgBitmap.recycle()
+            try { encoder.stop() } catch (_: Exception) {}
+            try { encoder.release() } catch (_: Exception) {}
+            try { inputSurface.release() } catch (_: Exception) {}
+            try { audioExtractor.release() } catch (_: Exception) {}
+            try {
+                if (muxerStarted) muxer.stop()
+            } catch (_: Exception) {}
+            try { muxer.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun createCenterCrop720p(src: Bitmap, targetW: Int, targetH: Int): Bitmap {
+        val scale = maxOf(targetW.toFloat() / src.width, targetH.toFloat() / src.height)
+        val scaledW = (src.width * scale).toInt().coerceAtLeast(targetW)
+        val scaledH = (src.height * scale).toInt().coerceAtLeast(targetH)
+        val scaled = Bitmap.createScaledBitmap(src, scaledW, scaledH, true)
+        val x = ((scaledW - targetW) / 2).coerceAtLeast(0)
+        val y = ((scaledH - targetH) / 2).coerceAtLeast(0)
+        val cropped = Bitmap.createBitmap(scaled, x, y, targetW, targetH)
+        if (scaled !== cropped && scaled !== src) scaled.recycle()
+        return cropped
+    }
+
+
+    private fun runMShortsTask(shortsUrl: String, styleIdx: Int, muteAudio: Boolean) {
+        workerExecutor.execute {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoDownloader::MShorts")
+            wakeLock.acquire(60 * 60 * 1000L)
+
+            val tempDir = File(cacheDir, "mshorts_${System.currentTimeMillis()}")
+            tempDir.mkdirs()
+
+            try {
+                if (!engineInitialized) {
+                    emitProgress(0, "Initializing engine...", forceNotif = true)
+                    YoutubeDL.getInstance().init(applicationContext)
+                    FFmpeg.getInstance().init(applicationContext)
+                    engineInitialized = true
+                }
+
+                val dlDir = File(tempDir, "raw").apply { mkdirs() }
+                val rawFile = downloadWithYtDlp(shortsUrl, dlDir, "Best Quality (MP4)", "M Shorts")
+                if (cancelRequested) throw DownloadCancelledException()
+
+                val outName = "MShorts_${System.currentTimeMillis()}.mp4"
+                val outFile = File(tempDir, outName)
+
+                emitProgress(45, "Applying color & hue effect...", forceNotif = true)
+                renderMShortsVideo(rawFile, outFile, styleIdx, muteAudio)
+                if (cancelRequested) throw DownloadCancelledException()
+
+                emitProgress(99, "Saving to Downloads...", forceNotif = true)
+                saveToPublicDownloads(outFile, isAudio = false)
+                completeTask("Saved M Shorts: $outName", isError = false, progress = 100)
+            } catch (_: DownloadCancelledException) {
+                completeTask("M Shorts cancelled.", isError = false, progress = 0)
+            } catch (e: Exception) {
+                completeTask("Error: ${e.message}", isError = true, progress = 0)
+            } finally {
+                tempDir.deleteRecursively()
+                if (wakeLock.isHeld) wakeLock.release()
+            }
+        }
+    }
+
+    private fun renderMShortsVideo(inputFile: File, outFile: File, styleIdx: Int, muteAudio: Boolean) {
+        val videoExtractor = MediaExtractor()
+        videoExtractor.setDataSource(inputFile.absolutePath)
+
+        var videoTrackIdx = -1
+        var audioTrackIdx = -1
+        var inputVideoFormat: MediaFormat? = null
+        var inputAudioFormat: MediaFormat? = null
+
+        for (i in 0 until videoExtractor.trackCount) {
+            val fmt = videoExtractor.getTrackFormat(i)
+            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (videoTrackIdx == -1 && mime.startsWith("video/")) {
+                videoTrackIdx = i
+                inputVideoFormat = fmt
+            } else if (audioTrackIdx == -1 && mime.startsWith("audio/")) {
+                audioTrackIdx = i
+                inputAudioFormat = fmt
+            }
+        }
+
+        if (videoTrackIdx == -1 || inputVideoFormat == null) {
+            videoExtractor.release()
+            throw IllegalStateException("No video track found")
+        }
+
+        val rawW = inputVideoFormat.getInteger(MediaFormat.KEY_WIDTH)
+        val rawH = inputVideoFormat.getInteger(MediaFormat.KEY_HEIGHT)
+        val outW = (rawW and 1.inv()).coerceAtLeast(2)
+        val outH = (rawH and 1.inv()).coerceAtLeast(2)
+        val rotation = if (inputVideoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+            inputVideoFormat.getInteger(MediaFormat.KEY_ROTATION)
+        } else {
+            0
+        }
+        val durationUs = if (inputVideoFormat.containsKey(MediaFormat.KEY_DURATION)) {
+            inputVideoFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1_000_000L)
+        } else {
+            30_000_000L
+        }
+        val videoMime = inputVideoFormat.getString(MediaFormat.KEY_MIME) ?: MediaFormat.MIMETYPE_VIDEO_AVC
+
+        val encFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, 4_000_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, 30)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+        }
+
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoder.configure(encFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val encoderSurface = encoder.createInputSurface()
+        encoder.start()
+
+        val eglDisplay: EGLDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+        val version = IntArray(2)
+        EGL14.eglInitialize(eglDisplay, version, 0, version, 1)
+
+        val attribList = intArrayOf(
+            EGL14.EGL_RED_SIZE, 8,
+            EGL14.EGL_GREEN_SIZE, 8,
+            EGL14.EGL_BLUE_SIZE, 8,
+            EGL14.EGL_ALPHA_SIZE, 8,
+            EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+            0x3142, 1, // EGL_RECORDABLE_ANDROID
+            EGL14.EGL_NONE
+        )
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0)
+        val eglContext: EGLContext = EGL14.eglCreateContext(
+            eglDisplay, configs[0], EGL14.EGL_NO_CONTEXT,
+            intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE), 0
+        )
+        val eglSurface: EGLSurface = EGL14.eglCreateWindowSurface(
+            eglDisplay, configs[0], encoderSurface, intArrayOf(EGL14.EGL_NONE), 0
+        )
+        EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+
+        val texIds = IntArray(1)
+        GLES20.glGenTextures(1, texIds, 0)
+        val oesTexId = texIds[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR.toFloat())
+        GLES20.glTexParameterf(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR.toFloat())
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        val frameSync = Object()
+        var frameAvailable = false
+        val surfaceTexture = SurfaceTexture(oesTexId)
+        surfaceTexture.setOnFrameAvailableListener({
+            synchronized(frameSync) {
+                frameAvailable = true
+                frameSync.notifyAll()
+            }
+        }, mainHandler)
+        val decoderSurface = Surface(surfaceTexture)
+
+        val decoder = MediaCodec.createDecoderByType(videoMime)
+        decoder.configure(inputVideoFormat, decoderSurface, null, 0)
+        decoder.start()
+
+        val vertexShaderCode = """
+            uniform mat4 uSTMatrix;
+            attribute vec4 aPosition;
+            attribute vec4 aTextureCoord;
+            varying vec2 vTexCoord;
+            void main() {
+                gl_Position = aPosition;
+                vTexCoord = (uSTMatrix * aTextureCoord).xy;
+            }
+        """.trimIndent()
+
+        val fragmentShaderCode = """
+            #extension GL_OES_EGL_image_external : require
+            precision mediump float;
+            varying vec2 vTexCoord;
+            uniform samplerExternalOES sTexture;
+            uniform float uHueRad;
+            uniform float uSat;
+            uniform float uContrast;
+            uniform float uMirror;
+            void main() {
+                vec2 uv = vTexCoord;
+                if (uMirror > 0.5) { uv.x = 1.0 - uv.x; }
+                vec4 c = texture2D(sTexture, uv);
+                vec3 rgb = c.rgb;
+                float cosA = cos(uHueRad);
+                float sinA = sin(uHueRad);
+                vec3 k = vec3(0.57735);
+                rgb = rgb * cosA + cross(k, rgb) * sinA + k * dot(k, rgb) * (1.0 - cosA);
+                float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+                rgb = mix(vec3(luma), rgb, uSat);
+                rgb = (rgb - 0.5) * uContrast + 0.5;
+                vec2 d = uv - 0.5;
+                rgb *= 1.0 - dot(d, d) * 0.30;
+                gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+            }
+        """.trimIndent()
+
+        fun compileShader(type: Int, code: String): Int {
+            val s = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(s, code)
+            GLES20.glCompileShader(s)
+            return s
+        }
+
+        val program = GLES20.glCreateProgram()
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertexShaderCode)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderCode)
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+        GLES20.glUseProgram(program)
+
+        val aPos = GLES20.glGetAttribLocation(program, "aPosition")
+        val aTex = GLES20.glGetAttribLocation(program, "aTextureCoord")
+        val uST = GLES20.glGetUniformLocation(program, "uSTMatrix")
+        val uHue = GLES20.glGetUniformLocation(program, "uHueRad")
+        val uSat = GLES20.glGetUniformLocation(program, "uSat")
+        val uCon = GLES20.glGetUniformLocation(program, "uContrast")
+        val uMir = GLES20.glGetUniformLocation(program, "uMirror")
+
+        // Style presets: 0=Hue Shift+Vibrant, 1=Cool Tone, 2=Warm Tone, 3=Mirror+Hue Shift
+        val hueRad = when (styleIdx) {
+            1 -> -0.45f
+            2 -> 0.45f
+            3 -> 0.85f
+            else -> 0.65f
+        }
+        val satVal = when (styleIdx) {
+            1 -> 1.18f
+            2 -> 1.25f
+            else -> 1.30f
+        }
+        val conVal = 1.08f
+        val mirVal = if (styleIdx == 3) 1.0f else 0.0f
+
+        val quadVerts = floatArrayOf(
+            -1f, -1f, 0f, 0f,
+             1f, -1f, 1f, 0f,
+            -1f,  1f, 0f, 1f,
+             1f,  1f, 1f, 1f
+        )
+        val vbo = ByteBuffer.allocateDirect(quadVerts.size * 4)
+            .order(java.nio.ByteOrder.nativeOrder()).asFloatBuffer().apply {
+                put(quadVerts)
+                position(0)
+            }
+        val stMatrix = FloatArray(16)
+
+        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        if (rotation != 0) muxer.setOrientationHint(rotation)
+
+        var muxerVideoTrack = -1
+        var muxerAudioTrack = -1
+        var muxerStarted = false
+        val encInfo = MediaCodec.BufferInfo()
+        val decInfo = MediaCodec.BufferInfo()
+
+        fun drainEncoder(endOfStream: Boolean) {
+            if (endOfStream) encoder.signalEndOfInputStream()
+            while (true) {
+                val outIdx = encoder.dequeueOutputBuffer(encInfo, if (endOfStream) 10_000L else 0L)
+                when {
+                    outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        if (!muxerStarted) {
+                            muxerVideoTrack = muxer.addTrack(encoder.outputFormat)
+                            if (!muteAudio && inputAudioFormat != null) {
+                                muxerAudioTrack = muxer.addTrack(inputAudioFormat)
+                            }
+                            muxer.start()
+                            muxerStarted = true
+                        }
+                    }
+                    outIdx >= 0 -> {
+                        val buf = encoder.getOutputBuffer(outIdx)
+                        if (buf != null && encInfo.size > 0 &&
+                            (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted
+                        ) {
+                            buf.position(encInfo.offset)
+                            buf.limit(encInfo.offset + encInfo.size)
+                            muxer.writeSampleData(muxerVideoTrack, buf, encInfo)
+                        }
+                        encoder.releaseOutputBuffer(outIdx, false)
+                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    }
+                }
+            }
+        }
+
+        videoExtractor.selectTrack(videoTrackIdx)
+        var inputDone = false
+        var outputDone = false
+        var lastUi = 0L
+
+        try {
+            while (!outputDone) {
+                if (cancelRequested) throw DownloadCancelledException()
+
+                if (!inputDone) {
+                    val inIdx = decoder.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = decoder.getInputBuffer(inIdx)!!
+                        val sampleSize = videoExtractor.readSampleData(inBuf, 0)
+                        if (sampleSize < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            decoder.queueInputBuffer(inIdx, 0, sampleSize, videoExtractor.sampleTime, 0)
+                            videoExtractor.advance()
+                        }
+                    }
+                }
+
+                val outIdx = decoder.dequeueOutputBuffer(decInfo, 5_000L)
+                if (outIdx >= 0) {
+                    val doRender = decInfo.size != 0
+                    decoder.releaseOutputBuffer(outIdx, doRender)
+                    if (doRender) {
+                        synchronized(frameSync) {
+                            while (!frameAvailable) {
+                                frameSync.wait(500)
+                                if (!frameAvailable) break
+                            }
+                            frameAvailable = false
+                        }
+                        surfaceTexture.updateTexImage()
+                        surfaceTexture.getTransformMatrix(stMatrix)
+
+                        GLES20.glViewport(0, 0, outW, outH)
+                        GLES20.glUseProgram(program)
+                        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+
+                        vbo.position(0)
+                        GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 16, vbo)
+                        GLES20.glEnableVertexAttribArray(aPos)
+                        vbo.position(2)
+                        GLES20.glVertexAttribPointer(aTex, 2, GLES20.GL_FLOAT, false, 16, vbo)
+                        GLES20.glEnableVertexAttribArray(aTex)
+
+                        GLES20.glUniformMatrix4fv(uST, 1, false, stMatrix, 0)
+                        GLES20.glUniform1f(uHue, hueRad)
+                        GLES20.glUniform1f(uSat, satVal)
+                        GLES20.glUniform1f(uCon, conVal)
+                        GLES20.glUniform1f(uMir, mirVal)
+
+                        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+                        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, decInfo.presentationTimeUs * 1000L)
+                        EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+                        drainEncoder(false)
+
+                        val now = System.currentTimeMillis()
+                        if (now - lastUi >= 200) {
+                            lastUi = now
+                            val pct = 45 + ((decInfo.presentationTimeUs * 50) / durationUs).toInt().coerceIn(0, 50)
+                            emitProgress(pct, "Applying color & hue effect — $pct%")
+                        }
+                    }
+                    if ((decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        outputDone = true
+                        drainEncoder(true)
+                    }
+                }
+            }
+
+            if (!muteAudio && muxerStarted && muxerAudioTrack >= 0 && audioTrackIdx >= 0) {
+                emitProgress(96, "Copying original audio...", forceNotif = true)
+                videoExtractor.unselectTrack(videoTrackIdx)
+                videoExtractor.selectTrack(audioTrackIdx)
+                videoExtractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                val audioBuf = ByteBuffer.allocateDirect(256 * 1024)
+                val audioInfo = MediaCodec.BufferInfo()
+                while (true) {
+                    if (cancelRequested) throw DownloadCancelledException()
+                    val sampleSize = videoExtractor.readSampleData(audioBuf, 0)
+                    if (sampleSize < 0) break
+                    audioInfo.offset = 0
+                    audioInfo.size = sampleSize
+                    audioInfo.presentationTimeUs = videoExtractor.sampleTime
+                    audioInfo.flags = videoExtractor.sampleFlags
+                    muxer.writeSampleData(muxerAudioTrack, audioBuf, audioInfo)
+                    videoExtractor.advance()
+                }
+            }
+        } finally {
+            try { decoder.stop() } catch (_: Exception) {}
+            try { decoder.release() } catch (_: Exception) {}
+            try { decoderSurface.release() } catch (_: Exception) {}
+            try { surfaceTexture.release() } catch (_: Exception) {}
+            try { encoder.stop() } catch (_: Exception) {}
+            try { encoder.release() } catch (_: Exception) {}
+            try { encoderSurface.release() } catch (_: Exception) {}
+            try { videoExtractor.release() } catch (_: Exception) {}
+            try {
+                if (muxerStarted) muxer.stop()
+            } catch (_: Exception) {}
+            try { muxer.release() } catch (_: Exception) {}
+            try {
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+                EGL14.eglDestroySurface(eglDisplay, eglSurface)
+                EGL14.eglDestroyContext(eglDisplay, eglContext)
+                EGL14.eglTerminate(eglDisplay)
+            } catch (_: Exception) {}
+        }
+    }
+
 }

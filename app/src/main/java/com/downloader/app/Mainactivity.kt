@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +21,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -31,10 +33,18 @@ import androidx.core.content.ContextCompat
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import java.io.File
+import java.io.FileOutputStream
 import java.net.URLEncoder
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity(), DownloadService.Listener {
+
+    private lateinit var menuButton: TextView
+    private lateinit var headerTitle: TextView
+    private lateinit var headerSubtitle: TextView
+    private lateinit var downloaderSection: LinearLayout
+    private lateinit var snowSection: LinearLayout
+    private lateinit var mShortsSection: LinearLayout
 
     private lateinit var urlInput: EditText
     private lateinit var pasteButton: Button
@@ -42,6 +52,19 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private lateinit var next30Check: CheckBox
     private lateinit var downloadButton: Button
     private lateinit var loginButton: Button
+
+    private lateinit var snowUrlInput: EditText
+    private lateinit var snowPasteButton: Button
+    private lateinit var pickImageButton: Button
+    private lateinit var imageStatusText: TextView
+    private lateinit var exportSnowButton: Button
+
+    private lateinit var mShortsUrlInput: EditText
+    private lateinit var mShortsPasteButton: Button
+    private lateinit var mShortsStyleSpinner: Spinner
+    private lateinit var mShortsMuteCheck: CheckBox
+    private lateinit var exportMShortsButton: Button
+
     private lateinit var cancelButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
@@ -49,6 +72,14 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private val initExecutor = Executors.newSingleThreadExecutor()
     private val updateExecutor = Executors.newSingleThreadExecutor()
     private var engineReady = false
+    private var currentMode = 0 // 0=Downloader, 1=SnowMaker, 2=MShorts
+    private val mShortsStyles = listOf(
+        "Hue Shift + Vibrant",
+        "Cool Blue Tone",
+        "Warm Golden Tone",
+        "Mirror + Color Shift"
+    )
+    private var selectedSnowImagePath: String? = null
     private var lastAutoDetectedClip: String? = null
 
     private val qualities = listOf(
@@ -106,9 +137,40 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         }
     }
 
+    private val pickImageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val dest = File(cacheDir, "snow_thumb.jpg")
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(dest).use { out -> inp.copyTo(out, 65536) }
+                }
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(dest.absolutePath, opts)
+                if (opts.outWidth > 0 && opts.outHeight > 0) {
+                    selectedSnowImagePath = dest.absolutePath
+                    imageStatusText.text = "Image ready (${opts.outWidth}x${opts.outHeight}) — will export 720p"
+                    pickImageButton.text = "Change Thumbnail Image"
+                } else {
+                    Toast.makeText(this, "Could not read selected image.", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "Image error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
+        menuButton = findViewById(R.id.menuButton)
+        headerTitle = findViewById(R.id.headerTitle)
+        headerSubtitle = findViewById(R.id.headerSubtitle)
+        downloaderSection = findViewById(R.id.downloaderSection)
+        snowSection = findViewById(R.id.snowSection)
+        mShortsSection = findViewById(R.id.mShortsSection)
 
         urlInput = findViewById(R.id.urlInput)
         pasteButton = findViewById(R.id.pasteButton)
@@ -116,6 +178,19 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         next30Check = findViewById(R.id.next30Check)
         downloadButton = findViewById(R.id.downloadButton)
         loginButton = findViewById(R.id.loginButton)
+
+        snowUrlInput = findViewById(R.id.snowUrlInput)
+        snowPasteButton = findViewById(R.id.snowPasteButton)
+        pickImageButton = findViewById(R.id.pickImageButton)
+        imageStatusText = findViewById(R.id.imageStatusText)
+        exportSnowButton = findViewById(R.id.exportSnowButton)
+
+        mShortsUrlInput = findViewById(R.id.mShortsUrlInput)
+        mShortsPasteButton = findViewById(R.id.mShortsPasteButton)
+        mShortsStyleSpinner = findViewById(R.id.mShortsStyleSpinner)
+        mShortsMuteCheck = findViewById(R.id.mShortsMuteCheck)
+        exportMShortsButton = findViewById(R.id.exportMShortsButton)
+
         cancelButton = findViewById(R.id.cancelButton)
         progressBar = findViewById(R.id.progressBar)
         statusText = findViewById(R.id.statusText)
@@ -123,11 +198,18 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, qualities)
         qualitySpinner.adapter = adapter
 
+        val mShortsAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, mShortsStyles)
+        mShortsStyleSpinner.adapter = mShortsAdapter
+
         qualitySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
                 triggerPrefetchIfSingleUrl()
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        menuButton.setOnClickListener {
+            showModeMenu()
         }
 
         requestNotificationPermissionIfNeeded()
@@ -146,8 +228,42 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             }
         }
 
+        snowPasteButton.setOnClickListener {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+            if (!clipText.isNullOrEmpty()) {
+                snowUrlInput.setText(clipText)
+                lastAutoDetectedClip = clipText
+            } else {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        pickImageButton.setOnClickListener {
+            pickImageLauncher.launch(arrayOf("image/*"))
+        }
+
         downloadButton.setOnClickListener {
             startDownload()
+        }
+
+        exportSnowButton.setOnClickListener {
+            startSnowVideoExport()
+        }
+
+        mShortsPasteButton.setOnClickListener {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+            if (!clipText.isNullOrEmpty()) {
+                mShortsUrlInput.setText(clipText)
+                lastAutoDetectedClip = clipText
+            } else {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        exportMShortsButton.setOnClickListener {
+            startMShortsExport()
         }
 
         loginButton.setOnClickListener {
@@ -156,11 +272,53 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
 
         cancelButton.setOnClickListener {
             cancelButton.isEnabled = false
-            statusText.text = "Cancelling download..."
+            statusText.text = "Cancelling..."
             val cancelIntent = Intent(this, DownloadService::class.java).apply {
                 action = DownloadService.ACTION_CANCEL
             }
             startService(cancelIntent)
+        }
+    }
+
+    private fun showModeMenu() {
+        val popup = PopupMenu(this, menuButton)
+        popup.menu.add(0, 0, 0, "Video Downloader")
+        popup.menu.add(0, 1, 1, "Snow Video Maker (720p)")
+        popup.menu.add(0, 2, 2, "M Shorts (Color & Hue)")
+        popup.setOnMenuItemClickListener { item ->
+            switchMode(item.itemId)
+            true
+        }
+        popup.show()
+    }
+
+    private fun switchMode(mode: Int) {
+        currentMode = mode
+        downloaderSection.visibility = if (mode == 0) View.VISIBLE else View.GONE
+        snowSection.visibility = if (mode == 1) View.VISIBLE else View.GONE
+        mShortsSection.visibility = if (mode == 2) View.VISIBLE else View.GONE
+        when (mode) {
+            1 -> {
+                headerTitle.text = "Snow Video Maker"
+                headerSubtitle.text = "Song Link + Thumbnail → 720p Snowfall MP4"
+                if (!DownloadService.isDownloading) {
+                    statusText.text = "Paste song link & attach image to export 720p."
+                }
+            }
+            2 -> {
+                headerTitle.text = "M Shorts"
+                headerSubtitle.text = "Shorts Link → Hue & Color Adjustment"
+                if (!DownloadService.isDownloading) {
+                    statusText.text = "Paste Shorts link, pick color style & export."
+                }
+            }
+            else -> {
+                headerTitle.text = "All-in-One Video Downloader"
+                headerSubtitle.text = "TikTok • YouTube & Shorts • Instagram • X • Facebook"
+                if (!DownloadService.isDownloading) {
+                    statusText.text = DownloadService.currentStatus
+                }
+            }
         }
     }
 
@@ -193,9 +351,14 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim()
             if (!sharedText.isNullOrEmpty()) {
-                urlInput.setText(sharedText)
+                val targetInput = when (currentMode) {
+                    1 -> snowUrlInput
+                    2 -> mShortsUrlInput
+                    else -> urlInput
+                }
+                targetInput.setText(sharedText)
                 lastAutoDetectedClip = sharedText
-                if (!DownloadService.isDownloading) {
+                if (!DownloadService.isDownloading && currentMode == 0) {
                     statusText.text = "Link detected! Preparing in background..."
                     triggerPrefetchIfSingleUrl()
                 }
@@ -210,19 +373,30 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()?.trim() ?: return
             if (!isLikelyVideoUrl(clipText)) return
 
-            val currentText = urlInput.text.toString().trim()
+            val targetInput = when (currentMode) {
+                1 -> snowUrlInput
+                2 -> mShortsUrlInput
+                else -> urlInput
+            }
+            val currentText = targetInput.text.toString().trim()
             val shouldFill = currentText.isEmpty() || (currentText == lastAutoDetectedClip && clipText != lastAutoDetectedClip)
             if (shouldFill) {
-                urlInput.setText(clipText)
+                targetInput.setText(clipText)
                 lastAutoDetectedClip = clipText
-                statusText.text = "Link auto-detected! Preparing in background..."
-                triggerPrefetchIfSingleUrl()
+                when (currentMode) {
+                    1 -> statusText.text = "Song link auto-detected! Attach image & export."
+                    2 -> statusText.text = "Shorts link auto-detected! Pick color & export."
+                    else -> {
+                        statusText.text = "Link auto-detected! Preparing in background..."
+                        triggerPrefetchIfSingleUrl()
+                    }
+                }
             }
         } catch (_: Exception) {}
     }
 
     private fun triggerPrefetchIfSingleUrl() {
-        if (!engineReady || DownloadService.isDownloading) return
+        if (!engineReady || DownloadService.isDownloading || currentMode != 0) return
         val text = urlInput.text.toString().trim()
         if (text.isEmpty() || text.contains('\n')) return
         if (!isLikelyVideoUrl(text)) return
@@ -260,6 +434,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             return
         }
         downloadButton.isEnabled = false
+        exportSnowButton.isEnabled = false
+        exportMShortsButton.isEnabled = false
         initExecutor.execute {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
@@ -309,10 +485,54 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         ContextCompat.startForegroundService(this, serviceIntent)
     }
 
+    private fun startSnowVideoExport() {
+        if (!engineReady || DownloadService.isDownloading) return
+
+        val songUrl = snowUrlInput.text.toString().trim()
+        if (songUrl.isEmpty()) {
+            Toast.makeText(this, "Please enter a song link", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val imagePath = selectedSnowImagePath
+        if (imagePath.isNullOrEmpty() || !File(imagePath).exists()) {
+            Toast.makeText(this, "Please select a thumbnail image first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val serviceIntent = Intent(this, DownloadService::class.java).apply {
+            action = DownloadService.ACTION_MAKE_SNOW_VIDEO
+            putExtra(DownloadService.EXTRA_INPUT, songUrl)
+            putExtra(DownloadService.EXTRA_IMAGE_PATH, imagePath)
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+    }
+
+    private fun startMShortsExport() {
+        if (!engineReady || DownloadService.isDownloading) return
+
+        val shortsUrl = mShortsUrlInput.text.toString().trim()
+        if (shortsUrl.isEmpty()) {
+            Toast.makeText(this, "Please enter a Shorts link", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val serviceIntent = Intent(this, DownloadService::class.java).apply {
+            action = DownloadService.ACTION_MAKE_M_SHORTS
+            putExtra(DownloadService.EXTRA_INPUT, shortsUrl)
+            putExtra(DownloadService.EXTRA_STYLE_INDEX, mShortsStyleSpinner.selectedItemPosition)
+            putExtra(DownloadService.EXTRA_MUTE_AUDIO, mShortsMuteCheck.isChecked)
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+    }
+
     private fun syncUiWithService() {
         if (DownloadService.isDownloading) {
             downloadButton.isEnabled = false
             downloadButton.text = "Downloading..."
+            exportSnowButton.isEnabled = false
+            exportSnowButton.text = "Exporting..."
+            exportMShortsButton.isEnabled = false
+            exportMShortsButton.text = "Processing..."
             cancelButton.visibility = View.VISIBLE
             cancelButton.isEnabled = true
             progressBar.progress = DownloadService.currentProgress
@@ -320,10 +540,14 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         } else {
             downloadButton.isEnabled = engineReady
             downloadButton.text = "Download Video"
+            exportSnowButton.isEnabled = engineReady
+            exportSnowButton.text = "Export 720p Snow Video"
+            exportMShortsButton.isEnabled = engineReady
+            exportMShortsButton.text = "Download & Apply Color Effect"
             cancelButton.visibility = View.GONE
             cancelButton.isEnabled = true
             progressBar.progress = DownloadService.currentProgress
-            if (engineReady) {
+            if (engineReady && currentMode == 0) {
                 statusText.text = DownloadService.currentStatus
             }
         }
@@ -333,12 +557,20 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         if (downloading) {
             downloadButton.isEnabled = false
             downloadButton.text = "Downloading..."
+            exportSnowButton.isEnabled = false
+            exportSnowButton.text = "Exporting..."
+            exportMShortsButton.isEnabled = false
+            exportMShortsButton.text = "Processing..."
             cancelButton.visibility = View.VISIBLE
             progressBar.progress = progress
             statusText.text = status
         } else {
             downloadButton.isEnabled = engineReady
             downloadButton.text = "Download Video"
+            exportSnowButton.isEnabled = engineReady
+            exportSnowButton.text = "Export 720p Snow Video"
+            exportMShortsButton.isEnabled = engineReady
+            exportMShortsButton.text = "Download & Apply Color Effect"
             cancelButton.visibility = View.GONE
             cancelButton.isEnabled = true
             progressBar.progress = progress
@@ -351,7 +583,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     }
 
     override fun onPrefetchReady(url: String) {
-        if (!DownloadService.isDownloading && urlInput.text.toString().trim() == url) {
+        if (!DownloadService.isDownloading && currentMode == 0 && urlInput.text.toString().trim() == url) {
             statusText.text = "Ready (Pre-fetched)! Tap Download for instant start."
         }
     }
