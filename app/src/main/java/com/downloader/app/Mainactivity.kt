@@ -14,6 +14,7 @@ import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -50,6 +51,26 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private var engineReady = false
     private var lastAutoDetectedClip: String? = null
 
+    private val qualities = listOf(
+        "Fastest (Auto HD)",
+        "Best Quality (MP4)",
+        "1080p Full HD",
+        "720p HD",
+        "480p",
+        "Audio Only (MP3)"
+    )
+
+    private val knownCookieDomains = listOf(
+        "google.com",
+        "youtube.com",
+        "tiktok.com",
+        "instagram.com",
+        "facebook.com",
+        "x.com",
+        "twitter.com",
+        "pinterest.com"
+    )
+
     private val exportCookiesLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain")
     ) { uri ->
@@ -59,7 +80,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 contentResolver.openOutputStream(uri)?.use { out ->
                     srcFile.inputStream().use { inp -> inp.copyTo(out) }
                 }
-                Toast.makeText(this, "Cookies exported successfully!", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "All cookies exported!", Toast.LENGTH_SHORT).show()
             } catch (e: Exception) {
                 Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_SHORT).show()
             }
@@ -74,7 +95,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 val text = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
                 if (text.isNotBlank()) {
                     File(filesDir, "cookies.txt").writeText(text)
-                    Toast.makeText(this, "Cookies imported successfully!", Toast.LENGTH_SHORT).show()
+                    val count = restoreCookiesIntoWebView(text)
+                    Toast.makeText(this, "Restored $count cookies into browser & engine!", Toast.LENGTH_LONG).show()
                 } else {
                     Toast.makeText(this, "Selected file is empty.", Toast.LENGTH_SHORT).show()
                 }
@@ -83,14 +105,6 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             }
         }
     }
-
-    private val qualities = listOf(
-        "Best Quality (MP4)",
-        "1080p Full HD",
-        "720p HD",
-        "480p",
-        "Audio Only (MP3)"
-    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,6 +123,13 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, qualities)
         qualitySpinner.adapter = adapter
 
+        qualitySpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                triggerPrefetchIfSingleUrl()
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
         requestNotificationPermissionIfNeeded()
         handleShareIntent(intent)
         initEngine()
@@ -119,6 +140,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             if (!clipText.isNullOrEmpty()) {
                 urlInput.setText(clipText)
                 lastAutoDetectedClip = clipText
+                triggerPrefetchIfSingleUrl()
             } else {
                 Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
             }
@@ -174,7 +196,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 urlInput.setText(sharedText)
                 lastAutoDetectedClip = sharedText
                 if (!DownloadService.isDownloading) {
-                    statusText.text = "Shared link ready! Tap Download to start."
+                    statusText.text = "Link detected! Preparing in background..."
+                    triggerPrefetchIfSingleUrl()
                 }
             }
         }
@@ -192,9 +215,19 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             if (shouldFill) {
                 urlInput.setText(clipText)
                 lastAutoDetectedClip = clipText
-                statusText.text = "Link auto-detected! Tap Download to start."
+                statusText.text = "Link auto-detected! Preparing in background..."
+                triggerPrefetchIfSingleUrl()
             }
         } catch (_: Exception) {}
+    }
+
+    private fun triggerPrefetchIfSingleUrl() {
+        if (!engineReady || DownloadService.isDownloading) return
+        val text = urlInput.text.toString().trim()
+        if (text.isEmpty() || text.contains('\n')) return
+        if (!isLikelyVideoUrl(text)) return
+        val selectedQuality = qualitySpinner.selectedItem?.toString() ?: "Fastest (Auto HD)"
+        DownloadService.prefetchInBackground(applicationContext, text, selectedQuality)
     }
 
     private fun isLikelyVideoUrl(text: String): Boolean {
@@ -223,6 +256,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         if (DownloadService.engineInitialized) {
             engineReady = true
             syncUiWithService()
+            triggerPrefetchIfSingleUrl()
             return
         }
         downloadButton.isEnabled = false
@@ -234,6 +268,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 engineReady = true
                 runOnUiThread {
                     syncUiWithService()
+                    triggerPrefetchIfSingleUrl()
                 }
                 val prefs = getSharedPreferences("dl_prefs", MODE_PRIVATE)
                 val lastUpdate = prefs.getLong("last_ytdlp_update", 0L)
@@ -315,6 +350,91 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
+    override fun onPrefetchReady(url: String) {
+        if (!DownloadService.isDownloading && urlInput.text.toString().trim() == url) {
+            statusText.text = "Ready (Pre-fetched)! Tap Download for instant start."
+        }
+    }
+
+    private fun saveAllWebViewCookies(currentUrl: String?): Int {
+        val cm = CookieManager.getInstance()
+        cm.flush()
+
+        val domainsToScan = linkedSetOf<String>()
+        if (!currentUrl.isNullOrBlank()) {
+            val host = Uri.parse(currentUrl).host?.removePrefix("www.")?.removePrefix("m.") ?: ""
+            if (host.isNotBlank()) domainsToScan.add(host)
+        }
+        domainsToScan.addAll(knownCookieDomains)
+
+        val file = File(filesDir, "cookies.txt")
+        val existingLines = if (file.exists()) {
+            file.readLines().filter { line ->
+                val trimmed = line.trim()
+                trimmed.isNotEmpty() && !trimmed.startsWith("#") &&
+                    domainsToScan.none { d -> trimmed.startsWith(".$d\t") }
+            }
+        } else {
+            emptyList()
+        }
+
+        val collectedLines = mutableListOf<String>()
+        for (domain in domainsToScan) {
+            val cookieDomain = ".$domain"
+            val raw = listOf("https://$domain", "https://www.$domain", "https://m.$domain", "https://accounts.$domain")
+                .mapNotNull { cm.getCookie(it) }
+                .filter { it.isNotBlank() }
+                .joinToString("; ")
+            if (raw.isBlank()) continue
+
+            val cookieMap = linkedMapOf<String, String>()
+            raw.split(";").forEach { part ->
+                val kv = part.trim().split("=", limit = 2)
+                if (kv.size == 2 && kv[0].trim().isNotEmpty()) {
+                    cookieMap[kv[0].trim()] = kv[1].trim()
+                }
+            }
+            cookieMap.forEach { (k, v) ->
+                collectedLines.add("$cookieDomain\tTRUE\t/\tTRUE\t253402300799\t$k\t$v")
+            }
+        }
+
+        if (collectedLines.isEmpty()) return 0
+        val allLines = listOf("# Netscape HTTP Cookie File") + existingLines + collectedLines
+        file.writeText(allLines.joinToString("\n") + "\n")
+        return collectedLines.size
+    }
+
+    private fun restoreCookiesIntoWebView(netscapeText: String): Int {
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        var count = 0
+        netscapeText.lines().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
+                val cols = trimmed.split("\t")
+                if (cols.size >= 7) {
+                    val domain = cols[0].trim()
+                    val cleanHost = domain.removePrefix(".")
+                    val pathStr = cols[2].trim().ifEmpty { "/" }
+                    val secure = cols[3].trim().equals("TRUE", ignoreCase = true)
+                    val name = cols[5].trim()
+                    val value = cols[6].trim()
+                    if (cleanHost.isNotEmpty() && name.isNotEmpty()) {
+                        val secAttr = if (secure) "; Secure" else ""
+                        val cookieWithDomain = "$name=$value; Domain=$domain; Path=$pathStr$secAttr"
+                        cm.setCookie("https://$cleanHost$pathStr", cookieWithDomain)
+                        cm.setCookie("https://www.$cleanHost$pathStr", cookieWithDomain)
+                        cm.setCookie("https://m.$cleanHost$pathStr", cookieWithDomain)
+                        count++
+                    }
+                }
+            }
+        }
+        cm.flush()
+        return count
+    }
+
     private fun openInAppBrowser() {
         val heightPx = (resources.displayMetrics.heightPixels * 0.62).toInt()
         val container = LinearLayout(this).apply {
@@ -364,6 +484,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         exportBtn.setOnClickListener {
+            saveAllWebViewCookies(null)
             val file = File(filesDir, "cookies.txt")
             if (!file.exists() || file.length() == 0L) {
                 Toast.makeText(this, "No saved cookies to export yet.", Toast.LENGTH_SHORT).show()
@@ -416,41 +537,16 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             .setTitle("Browser & Login")
             .setView(container)
             .setPositiveButton("Save Cookies") { _, _ ->
-                CookieManager.getInstance().flush()
-                val currentUrl = webView.url ?: urlBar.text.toString().trim()
-                val host = Uri.parse(currentUrl).host?.removePrefix("www.")?.removePrefix("m.") ?: ""
-                val cookieDomain = if (host.isNotBlank()) ".$host" else ""
-                val cm = CookieManager.getInstance()
-                val raw = listOf(currentUrl, "https://$host", "https://www.$host")
-                    .mapNotNull { cm.getCookie(it) }
-                    .filter { it.isNotBlank() }
-                    .joinToString("; ")
-
-                if (raw.isNotBlank() && cookieDomain.isNotBlank()) {
-                    val file = File(filesDir, "cookies.txt")
-                    val existing = if (file.exists()) {
-                        file.readLines().filter { !it.startsWith(cookieDomain) }
-                    } else {
-                        listOf("# Netscape HTTP Cookie File")
-                    }
-                    val cookieMap = linkedMapOf<String, String>()
-                    raw.split(";").forEach { part ->
-                        val kv = part.trim().split("=", limit = 2)
-                        if (kv.size == 2) {
-                            cookieMap[kv[0].trim()] = kv[1].trim()
-                        }
-                    }
-                    val newLines = cookieMap.map { (k, v) ->
-                        "$cookieDomain\tTRUE\t/\tTRUE\t253402300799\t$k\t$v"
-                    }
-                    file.writeText((existing + newLines).joinToString("\n") + "\n")
-                    Toast.makeText(this, "Cookies saved for $host!", Toast.LENGTH_SHORT).show()
+                val count = saveAllWebViewCookies(webView.url ?: urlBar.text.toString().trim())
+                if (count > 0) {
+                    Toast.makeText(this, "Saved $count cookies across all logins!", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "No cookies found on this page.", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "No login cookies found yet.", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNeutralButton("Clear All") { _, _ ->
                 CookieManager.getInstance().removeAllCookies(null)
+                CookieManager.getInstance().flush()
                 File(filesDir, "cookies.txt").delete()
                 Toast.makeText(this, "All saved logins cleared", Toast.LENGTH_SHORT).show()
             }

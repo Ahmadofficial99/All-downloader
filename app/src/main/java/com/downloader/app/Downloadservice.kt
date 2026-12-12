@@ -29,8 +29,10 @@ import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -41,7 +43,18 @@ class DownloadService : Service() {
     interface Listener {
         fun onStateChanged(downloading: Boolean, progress: Int, status: String)
         fun onFinished(message: String, isError: Boolean)
+        fun onPrefetchReady(url: String)
     }
+
+    private data class PrefetchEntry(
+        val url: String,
+        val quality: String,
+        val mediaUrl: String,
+        val fileName: String,
+        val isAudio: Boolean,
+        val videoId: String,
+        val createdAt: Long
+    )
 
     companion object {
         const val ACTION_START = "com.downloader.app.ACTION_START"
@@ -68,9 +81,149 @@ class DownloadService : Service() {
 
         @Volatile
         var engineInitialized: Boolean = false
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val prefetchExecutor = Executors.newSingleThreadExecutor()
+
+        @Volatile
+        private var cachedPrefetch: PrefetchEntry? = null
+
+        @Volatile
+        private var activePrefetchUrl: String? = null
+
+        @Volatile
+        private var activePrefetchQuality: String? = null
+
+        @Volatile
+        private var activePrefetchFuture: Future<*>? = null
+
+        fun prefetchInBackground(appContext: Context, url: String, quality: String) {
+            val cleanUrl = url.trim()
+            if (cleanUrl.isEmpty() || cleanUrl.contains('\n') || isDownloading) return
+            val isTikTok = cleanUrl.contains("tiktok.com", ignoreCase = true)
+            val isTikTokProfile = isTikTok && !cleanUrl.contains("/video/", ignoreCase = true) &&
+                !cleanUrl.contains("vt.tiktok.com", ignoreCase = true) &&
+                !cleanUrl.contains("vm.tiktok.com", ignoreCase = true) &&
+                cleanUrl.contains("/@")
+            if (isTikTokProfile) return
+
+            val existing = cachedPrefetch
+            if (existing != null &&
+                existing.url == cleanUrl &&
+                existing.quality == quality &&
+                System.currentTimeMillis() - existing.createdAt < 10 * 60 * 1000L
+            ) {
+                mainHandler.post { listener?.onPrefetchReady(cleanUrl) }
+                return
+            }
+
+            if (activePrefetchUrl == cleanUrl && activePrefetchQuality == quality && activePrefetchFuture?.isDone == false) {
+                return
+            }
+
+            activePrefetchUrl = cleanUrl
+            activePrefetchQuality = quality
+            activePrefetchFuture = prefetchExecutor.submit {
+                try {
+                    if (!engineInitialized) {
+                        YoutubeDL.getInstance().init(appContext)
+                        FFmpeg.getInstance().init(appContext)
+                        engineInitialized = true
+                    }
+
+                    val isAudio = quality == "Audio Only (MP3)"
+                    if (isTikTok) {
+                        val apiUrl = "https://www.tikwm.com/api/?url=${URLEncoder.encode(cleanUrl, "UTF-8")}&hd=1"
+                        val json = JSONObject(httpGetStatic(apiUrl))
+                        if (json.optInt("code", -1) == 0) {
+                            val data = json.optJSONObject("data")
+                            val mediaUrl = if (isAudio) {
+                                data?.optString("music").orEmpty()
+                            } else {
+                                data?.optString("hdplay").orEmpty().ifEmpty { data?.optString("play").orEmpty() }
+                            }
+                            if (mediaUrl.isNotBlank()) {
+                                val id = data?.optString("id").orEmpty().ifEmpty { System.currentTimeMillis().toString() }
+                                val ext = if (isAudio) "mp3" else "mp4"
+                                cachedPrefetch = PrefetchEntry(
+                                    url = cleanUrl,
+                                    quality = quality,
+                                    mediaUrl = mediaUrl,
+                                    fileName = "tiktok_$id.$ext",
+                                    isAudio = isAudio,
+                                    videoId = id,
+                                    createdAt = System.currentTimeMillis()
+                                )
+                                mainHandler.post { listener?.onPrefetchReady(cleanUrl) }
+                            }
+                        }
+                        return@submit
+                    }
+
+                    // Only pre-fetch direct single-stream formats (Fastest, 720p, 480p) to guarantee instant 0ms start
+                    if (isAudio || quality == "1080p Full HD" || quality == "Best Quality (MP4)") return@submit
+
+                    val request = YoutubeDLRequest(cleanUrl)
+                    request.addOption("--no-playlist")
+                    request.addOption("--geo-bypass")
+                    request.addOption("--no-check-certificates")
+                    request.addOption("--no-warnings")
+                    request.addOption("--socket-timeout", "10")
+                    val isYouTube = cleanUrl.contains("youtube.com", true) || cleanUrl.contains("youtu.be", true)
+                    if (isYouTube) {
+                        request.addOption("--extractor-args", "youtube:player_client=android_vr")
+                    }
+                    val fmt = when (quality) {
+                        "720p HD" -> "22/best[height<=720][ext=mp4]/best[height<=720]"
+                        "480p" -> "best[height<=480][ext=mp4]/best[height<=480]"
+                        else -> "22/18/best[ext=mp4]/best"
+                    }
+                    request.addOption("-f", fmt)
+
+                    val info = YoutubeDL.getInstance().getInfo(request)
+                    val directUrl = info.url.orEmpty()
+                    if (directUrl.startsWith("http") && !directUrl.contains(".m3u8", ignoreCase = true)) {
+                        val safeTitle = (info.title ?: "video")
+                            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                            .take(50)
+                            .ifBlank { "video" }
+                        val ext = info.ext?.takeIf { it.isNotBlank() } ?: "mp4"
+                        val vidId = info.id.orEmpty()
+                        cachedPrefetch = PrefetchEntry(
+                            url = cleanUrl,
+                            quality = quality,
+                            mediaUrl = directUrl,
+                            fileName = "${safeTitle}_${vidId}.$ext",
+                            isAudio = false,
+                            videoId = vidId,
+                            createdAt = System.currentTimeMillis()
+                        )
+                        mainHandler.post { listener?.onPrefetchReady(cleanUrl) }
+                    }
+                } catch (_: Exception) {
+                    // Silent pre-fetch failure; normal download path handles fallbacks
+                }
+            }
+        }
+
+        private fun httpGetStatic(urlStr: String): String {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10000
+                readTimeout = 12000
+                setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+            }
+            return try {
+                conn.inputStream.bufferedReader().use { it.readText() }
+            } finally {
+                conn.disconnect()
+            }
+        }
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
     private val workerExecutor = Executors.newSingleThreadExecutor()
     private val cancelExecutor = Executors.newSingleThreadExecutor()
     private val chunkPool = Executors.newFixedThreadPool(4)
@@ -106,7 +259,7 @@ class DownloadService : Service() {
             ACTION_START -> {
                 if (isDownloading) return START_NOT_STICKY
                 val rawInput = intent.getStringExtra(EXTRA_INPUT)?.trim().orEmpty()
-                val selectedQuality = intent.getStringExtra(EXTRA_QUALITY) ?: "Best Quality (MP4)"
+                val selectedQuality = intent.getStringExtra(EXTRA_QUALITY) ?: "Fastest (Auto HD)"
                 val next30 = intent.getBooleanExtra(EXTRA_NEXT30, false)
                 if (rawInput.isEmpty()) {
                     stopSelf()
@@ -401,7 +554,7 @@ class DownloadService : Service() {
         request.addOption("--download-archive", archiveFile.absolutePath)
         request.addOption("--geo-bypass")
         request.addOption("--no-check-certificates")
-        request.addOption("--concurrent-fragments", "8")
+        request.addOption("--concurrent-fragments", "4")
         request.addOption("--retries", "3")
         request.addOption("--no-part")
         request.addOption(
@@ -537,6 +690,33 @@ class DownloadService : Service() {
         isAudio: Boolean,
         label: String
     ): File {
+        // If pre-fetch is currently running for this exact URL & quality, wait for it so we don't duplicate work
+        if (activePrefetchUrl == url && activePrefetchQuality == selectedQuality) {
+            try {
+                activePrefetchFuture?.get()
+            } catch (_: Exception) {}
+        }
+
+        val cached = cachedPrefetch
+        if (cached != null &&
+            cached.url == url &&
+            cached.quality == selectedQuality &&
+            System.currentTimeMillis() - cached.createdAt < 10 * 60 * 1000L
+        ) {
+            try {
+                emitProgress(0, "$label — Instant download...", forceNotif = true)
+                val outFile = File(tempDir, cached.fileName)
+                downloadDirectFile(cached.mediaUrl, outFile, label)
+                if (cached.videoId.isNotBlank()) markDownloaded(cached.videoId)
+                cachedPrefetch = null
+                return outFile
+            } catch (e: DownloadCancelledException) {
+                throw e
+            } catch (_: Exception) {
+                cachedPrefetch = null
+            }
+        }
+
         var downloadedFile: File? = null
 
         if (url.contains("tiktok.com", ignoreCase = true)) {
@@ -616,7 +796,7 @@ class DownloadService : Service() {
     private fun downloadWithYtDlp(url: String, tempDir: File, selectedQuality: String, label: String): File {
         val isYouTube = url.contains("youtube.com", true) || url.contains("youtu.be", true)
         val strategies = if (isYouTube) {
-            listOf("android_vr", "ios", "web_safari,mweb")
+            listOf("android_vr", "web_safari,mweb", "ios")
         } else {
             listOf("")
         }
@@ -633,12 +813,11 @@ class DownloadService : Service() {
                 request.addOption("--no-playlist")
                 request.addOption("--geo-bypass")
                 request.addOption("--no-check-certificates")
-                request.addOption("--concurrent-fragments", "8")
-                request.addOption("--http-chunk-size", "10M")
+                request.addOption("--concurrent-fragments", "4")
                 request.addOption("--buffer-size", "64K")
                 request.addOption("--retries", "3")
                 request.addOption("--fragment-retries", "3")
-                request.addOption("--socket-timeout", "10")
+                request.addOption("--socket-timeout", "12")
                 request.addOption("--no-part")
                 request.addOption("--no-warnings")
                 request.addOption("--no-mtime")
@@ -647,20 +826,19 @@ class DownloadService : Service() {
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 )
 
-                if (cookiesFile.exists() && cookiesFile.length() > 0) {
+                val allowCookies = !isYouTube || client.contains("web")
+                if (allowCookies && cookiesFile.exists() && cookiesFile.length() > 0) {
                     request.addOption("--cookies", cookiesFile.absolutePath)
                 }
 
                 if (client.isNotEmpty()) {
-                    val args = if (client == "android_vr" || client == "ios") {
-                        "youtube:player_client=$client;player_skip=webpage,configs"
-                    } else {
-                        "youtube:player_client=$client"
-                    }
-                    request.addOption("--extractor-args", args)
+                    request.addOption("--extractor-args", "youtube:player_client=$client")
                 }
 
                 when (selectedQuality) {
+                    "Fastest (Auto HD)" -> {
+                        request.addOption("-f", "22/18/best[ext=mp4]/best")
+                    }
                     "Audio Only (MP3)" -> {
                         request.addOption("-x")
                         request.addOption("--audio-format", "mp3")
@@ -771,7 +949,7 @@ class DownloadService : Service() {
 
     private fun formatSpeed(bytesPerSec: Double): String {
         val mb = bytesPerSec / (1024.0 * 1024.0)
-        return if (mb >= 1.0) String.format("%.1f MB/s", mb) else String.format("%.0f KB/s", bytesPerSec / 1024.0)
+        return if (mb >= 1.0) String.format(Locale.US, "%.1f MB/s", mb) else String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1024.0)
     }
 
     private fun downloadDirectFile(fileUrl: String, outFile: File, label: String) {
