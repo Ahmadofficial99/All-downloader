@@ -45,6 +45,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private lateinit var downloaderSection: LinearLayout
     private lateinit var snowSection: LinearLayout
     private lateinit var mShortsSection: LinearLayout
+    private lateinit var ytLiveSection: LinearLayout
 
     private lateinit var urlInput: EditText
     private lateinit var pasteButton: Button
@@ -65,6 +66,15 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private lateinit var mShortsMuteCheck: CheckBox
     private lateinit var exportMShortsButton: Button
 
+    private lateinit var ytLiveKeyInput: EditText
+    private lateinit var ytLiveUrlInput: EditText
+    private lateinit var ytLivePasteButton: Button
+    private lateinit var ytLivePickAudioButton: Button
+    private lateinit var ytLiveAudioStatusText: TextView
+    private lateinit var ytLivePickImageButton: Button
+    private lateinit var ytLiveImageStatusText: TextView
+    private lateinit var startYtLiveButton: Button
+
     private lateinit var cancelButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
@@ -80,6 +90,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         "Mirror + Color Shift"
     )
     private var selectedSnowImagePath: String? = null
+    private var selectedYtLiveImagePath: String? = null
+    private var selectedYtLiveAudioPath: String? = null
     private var lastAutoDetectedClip: String? = null
 
     private val qualities = listOf(
@@ -161,6 +173,54 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         }
     }
 
+    private val pickYtLiveImageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val dest = File(cacheDir, "yt_live_thumb.jpg")
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(dest).use { out -> inp.copyTo(out, 65536) }
+                }
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(dest.absolutePath, opts)
+                if (opts.outWidth > 0 && opts.outHeight > 0) {
+                    selectedYtLiveImagePath = dest.absolutePath
+                    ytLiveImageStatusText.text = "Thumbnail ready (${opts.outWidth}x${opts.outHeight}) — 720p Live"
+                    ytLivePickImageButton.text = "Change Thumbnail Image"
+                } else {
+                    Toast.makeText(this, "Could not read selected image.", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "Image error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private val pickYtLiveAudioLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                val dest = File(cacheDir, "yt_live_local_audio.dat")
+                contentResolver.openInputStream(uri)?.use { inp ->
+                    FileOutputStream(dest).use { out -> inp.copyTo(out, 65536) }
+                }
+                if (dest.length() > 0L) {
+                    selectedYtLiveAudioPath = dest.absolutePath
+                    val sizeMb = String.format("%.1f MB", dest.length() / (1024.0 * 1024.0))
+                    ytLiveAudioStatusText.text = "Local audio ready ($sizeMb)"
+                    ytLivePickAudioButton.text = "Change Local Audio"
+                    ytLiveUrlInput.setText("")
+                } else {
+                    Toast.makeText(this, "Selected audio file is empty.", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "Audio error: ${e.message}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -171,6 +231,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         downloaderSection = findViewById(R.id.downloaderSection)
         snowSection = findViewById(R.id.snowSection)
         mShortsSection = findViewById(R.id.mShortsSection)
+        ytLiveSection = findViewById(R.id.ytLiveSection)
 
         urlInput = findViewById(R.id.urlInput)
         pasteButton = findViewById(R.id.pasteButton)
@@ -190,6 +251,20 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         mShortsStyleSpinner = findViewById(R.id.mShortsStyleSpinner)
         mShortsMuteCheck = findViewById(R.id.mShortsMuteCheck)
         exportMShortsButton = findViewById(R.id.exportMShortsButton)
+
+        ytLiveKeyInput = findViewById(R.id.ytLiveKeyInput)
+        ytLiveUrlInput = findViewById(R.id.ytLiveUrlInput)
+        ytLivePasteButton = findViewById(R.id.ytLivePasteButton)
+        ytLivePickAudioButton = findViewById(R.id.ytLivePickAudioButton)
+        ytLiveAudioStatusText = findViewById(R.id.ytLiveAudioStatusText)
+        ytLivePickImageButton = findViewById(R.id.ytLivePickImageButton)
+        ytLiveImageStatusText = findViewById(R.id.ytLiveImageStatusText)
+        startYtLiveButton = findViewById(R.id.startYtLiveButton)
+
+        val savedKey = getSharedPreferences("dl_prefs", MODE_PRIVATE).getString("yt_live_stream_key", "")
+        if (!savedKey.isNullOrBlank()) {
+            ytLiveKeyInput.setText(savedKey)
+        }
 
         cancelButton = findViewById(R.id.cancelButton)
         progressBar = findViewById(R.id.progressBar)
@@ -266,6 +341,29 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             startMShortsExport()
         }
 
+        ytLivePasteButton.setOnClickListener {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clipText = clipboard.primaryClip?.getItemAt(0)?.text?.toString()?.trim()
+            if (!clipText.isNullOrEmpty()) {
+                ytLiveUrlInput.setText(clipText)
+                lastAutoDetectedClip = clipText
+            } else {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        ytLivePickAudioButton.setOnClickListener {
+            pickYtLiveAudioLauncher.launch(arrayOf("audio/*"))
+        }
+
+        ytLivePickImageButton.setOnClickListener {
+            pickYtLiveImageLauncher.launch(arrayOf("image/*"))
+        }
+
+        startYtLiveButton.setOnClickListener {
+            startYtLiveStream()
+        }
+
         loginButton.setOnClickListener {
             openInAppBrowser()
         }
@@ -285,6 +383,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         popup.menu.add(0, 0, 0, "Video Downloader")
         popup.menu.add(0, 1, 1, "Snow Video Maker (720p)")
         popup.menu.add(0, 2, 2, "M Shorts (Color & Hue)")
+        popup.menu.add(0, 3, 3, "YT Live (720p Snow Stream)")
         popup.setOnMenuItemClickListener { item ->
             switchMode(item.itemId)
             true
@@ -297,6 +396,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         downloaderSection.visibility = if (mode == 0) View.VISIBLE else View.GONE
         snowSection.visibility = if (mode == 1) View.VISIBLE else View.GONE
         mShortsSection.visibility = if (mode == 2) View.VISIBLE else View.GONE
+        ytLiveSection.visibility = if (mode == 3) View.VISIBLE else View.GONE
         when (mode) {
             1 -> {
                 headerTitle.text = "Snow Video Maker"
@@ -310,6 +410,13 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 headerSubtitle.text = "Shorts Link → Hue & Color Adjustment"
                 if (!DownloadService.isDownloading) {
                     statusText.text = "Paste Shorts link, pick color style & export."
+                }
+            }
+            3 -> {
+                headerTitle.text = "YT Live Studio"
+                headerSubtitle.text = "Stream Key + Song + Thumbnail → 720p Live"
+                if (!DownloadService.isDownloading) {
+                    statusText.text = "Paste Stream Key, song link (or audio) & thumbnail to Go Live."
                 }
             }
             else -> {
@@ -354,6 +461,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 val targetInput = when (currentMode) {
                     1 -> snowUrlInput
                     2 -> mShortsUrlInput
+                    3 -> ytLiveUrlInput
                     else -> urlInput
                 }
                 targetInput.setText(sharedText)
@@ -376,6 +484,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             val targetInput = when (currentMode) {
                 1 -> snowUrlInput
                 2 -> mShortsUrlInput
+                3 -> ytLiveUrlInput
                 else -> urlInput
             }
             val currentText = targetInput.text.toString().trim()
@@ -386,6 +495,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 when (currentMode) {
                     1 -> statusText.text = "Song link auto-detected! Attach image & export."
                     2 -> statusText.text = "Shorts link auto-detected! Pick color & export."
+                    3 -> statusText.text = "Song link auto-detected! Add Stream Key & thumbnail to Go Live."
                     else -> {
                         statusText.text = "Link auto-detected! Preparing in background..."
                         triggerPrefetchIfSingleUrl()
@@ -436,6 +546,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         downloadButton.isEnabled = false
         exportSnowButton.isEnabled = false
         exportMShortsButton.isEnabled = false
+        startYtLiveButton.isEnabled = false
         initExecutor.execute {
             try {
                 YoutubeDL.getInstance().init(applicationContext)
@@ -525,6 +636,43 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         ContextCompat.startForegroundService(this, serviceIntent)
     }
 
+    private fun startYtLiveStream() {
+        if (!engineReady || DownloadService.isDownloading) return
+
+        val streamKey = ytLiveKeyInput.text.toString().trim()
+        if (streamKey.isEmpty()) {
+            Toast.makeText(this, "Please paste your YouTube Stream Key", Toast.LENGTH_SHORT).show()
+            return
+        }
+        getSharedPreferences("dl_prefs", MODE_PRIVATE)
+            .edit()
+            .putString("yt_live_stream_key", streamKey)
+            .apply()
+
+        val songUrl = ytLiveUrlInput.text.toString().trim()
+        val localAudio = selectedYtLiveAudioPath
+        val hasLocalAudio = !localAudio.isNullOrEmpty() && File(localAudio).exists()
+        if (songUrl.isEmpty() && !hasLocalAudio) {
+            Toast.makeText(this, "Please paste a song link or pick a local audio file", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val imagePath = selectedYtLiveImagePath
+        if (imagePath.isNullOrEmpty() || !File(imagePath).exists()) {
+            Toast.makeText(this, "Please select a thumbnail image first", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val serviceIntent = Intent(this, DownloadService::class.java).apply {
+            action = DownloadService.ACTION_START_YT_LIVE
+            putExtra(DownloadService.EXTRA_STREAM_KEY, streamKey)
+            putExtra(DownloadService.EXTRA_INPUT, songUrl)
+            putExtra(DownloadService.EXTRA_AUDIO_PATH, if (songUrl.isEmpty()) localAudio.orEmpty() else "")
+            putExtra(DownloadService.EXTRA_IMAGE_PATH, imagePath)
+        }
+        ContextCompat.startForegroundService(this, serviceIntent)
+    }
+
     private fun syncUiWithService() {
         if (DownloadService.isDownloading) {
             downloadButton.isEnabled = false
@@ -533,6 +681,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             exportSnowButton.text = "Exporting..."
             exportMShortsButton.isEnabled = false
             exportMShortsButton.text = "Processing..."
+            startYtLiveButton.isEnabled = false
+            startYtLiveButton.text = "Streaming Live..."
             cancelButton.visibility = View.VISIBLE
             cancelButton.isEnabled = true
             progressBar.progress = DownloadService.currentProgress
@@ -544,6 +694,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             exportSnowButton.text = "Export 720p Snow Video"
             exportMShortsButton.isEnabled = engineReady
             exportMShortsButton.text = "Download & Apply Color Effect"
+            startYtLiveButton.isEnabled = engineReady
+            startYtLiveButton.text = "Go Live (720p Snow Stream)"
             cancelButton.visibility = View.GONE
             cancelButton.isEnabled = true
             progressBar.progress = DownloadService.currentProgress
@@ -561,6 +713,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             exportSnowButton.text = "Exporting..."
             exportMShortsButton.isEnabled = false
             exportMShortsButton.text = "Processing..."
+            startYtLiveButton.isEnabled = false
+            startYtLiveButton.text = "Streaming Live..."
             cancelButton.visibility = View.VISIBLE
             progressBar.progress = progress
             statusText.text = status
@@ -571,6 +725,8 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             exportSnowButton.text = "Export 720p Snow Video"
             exportMShortsButton.isEnabled = engineReady
             exportMShortsButton.text = "Download & Apply Color Effect"
+            startYtLiveButton.isEnabled = engineReady
+            startYtLiveButton.text = "Go Live (720p Snow Stream)"
             cancelButton.visibility = View.GONE
             cancelButton.isEnabled = true
             progressBar.progress = progress

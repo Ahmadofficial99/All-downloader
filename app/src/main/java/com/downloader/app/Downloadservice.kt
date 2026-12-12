@@ -39,7 +39,10 @@ import android.os.Looper
 import android.os.PowerManager
 import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
+import com.pedro.common.ConnectChecker
+import com.pedro.rtmp.rtmp.RtmpClient
 import com.yausername.ffmpeg.FFmpeg
+import java.util.concurrent.TimeUnit
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import org.json.JSONObject
@@ -85,8 +88,11 @@ class DownloadService : Service() {
         const val ACTION_START = "com.downloader.app.ACTION_START"
         const val ACTION_MAKE_SNOW_VIDEO = "com.downloader.app.ACTION_MAKE_SNOW_VIDEO"
         const val ACTION_MAKE_M_SHORTS = "com.downloader.app.ACTION_MAKE_M_SHORTS"
+        const val ACTION_START_YT_LIVE = "com.downloader.app.ACTION_START_YT_LIVE"
         const val ACTION_CANCEL = "com.downloader.app.ACTION_CANCEL"
         const val EXTRA_INPUT = "extra_input"
+        const val EXTRA_STREAM_KEY = "extra_stream_key"
+        const val EXTRA_AUDIO_PATH = "extra_audio_path"
         const val EXTRA_QUALITY = "extra_quality"
         const val EXTRA_NEXT30 = "extra_next30"
         const val EXTRA_IMAGE_PATH = "extra_image_path"
@@ -361,6 +367,33 @@ class DownloadService : Service() {
 
                 emitProgress(0, "Downloading Shorts (Best Quality)...", forceNotif = true)
                 runMShortsTask(shortsUrl, styleIdx, muteAudio)
+            }
+
+            ACTION_START_YT_LIVE -> {
+                if (isDownloading) return START_NOT_STICKY
+                val streamKey = intent.getStringExtra(EXTRA_STREAM_KEY)?.trim().orEmpty()
+                val songUrl = intent.getStringExtra(EXTRA_INPUT)?.trim().orEmpty()
+                val localAudioPath = intent.getStringExtra(EXTRA_AUDIO_PATH)?.trim().orEmpty()
+                val imagePath = intent.getStringExtra(EXTRA_IMAGE_PATH)?.trim().orEmpty()
+                if (streamKey.isEmpty() || imagePath.isEmpty() || (songUrl.isEmpty() && localAudioPath.isEmpty())) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+
+                cancelRequested = false
+                isDownloading = true
+                currentProgress = 0
+                currentStatus = "Preparing YT Live stream..."
+
+                val notif = buildProgressNotification("Preparing YT Live stream...", 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIF_ID, notif)
+                }
+
+                emitProgress(0, "Preparing audio for YT Live...", forceNotif = true)
+                runYtLiveTask(streamKey, songUrl, localAudioPath, imagePath)
             }
         }
         return START_NOT_STICKY
@@ -1456,6 +1489,328 @@ class DownloadService : Service() {
         return cropped
     }
 
+
+    private fun runYtLiveTask(streamKey: String, songUrl: String, localAudioPath: String, imagePath: String) {
+        workerExecutor.execute {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoDownloader::YtLive")
+            wakeLock.acquire(4 * 60 * 60 * 1000L)
+
+            val tempDir = File(cacheDir, "ytlive_${System.currentTimeMillis()}")
+            tempDir.mkdirs()
+
+            try {
+                if (!engineInitialized) {
+                    emitProgress(0, "Initializing engine...", forceNotif = true)
+                    YoutubeDL.getInstance().init(applicationContext)
+                    FFmpeg.getInstance().init(applicationContext)
+                    engineInitialized = true
+                }
+
+                val rawAudioFile = if (songUrl.isNotEmpty()) {
+                    val audioDir = File(tempDir, "audio").apply { mkdirs() }
+                    downloadAudioM4a(songUrl, audioDir)
+                } else {
+                    val f = File(localAudioPath)
+                    if (!f.exists()) throw IllegalStateException("Selected local audio file not found")
+                    f
+                }
+                if (cancelRequested) throw DownloadCancelledException()
+
+                val thumbFile = File(imagePath)
+                if (!thumbFile.exists()) throw IllegalStateException("Thumbnail image not found")
+
+                val aacAudioFile = ensureAacAudioFile(rawAudioFile, tempDir)
+                if (cancelRequested) throw DownloadCancelledException()
+
+                val streamedSec = streamSnowLive720p(streamKey, thumbFile, aacAudioFile)
+                completeTask("YT Live ended (${formatLiveDuration(streamedSec)}).", isError = false, progress = 100)
+            } catch (_: DownloadCancelledException) {
+                completeTask("YT Live stream stopped.", isError = false, progress = 0)
+            } catch (e: Exception) {
+                completeTask("Live Error: ${e.message}", isError = true, progress = 0)
+            } finally {
+                tempDir.deleteRecursively()
+                if (wakeLock.isHeld) wakeLock.release()
+            }
+        }
+    }
+
+    private fun ensureAacAudioFile(inputAudio: File, tempDir: File): File {
+        var needsTranscode = true
+        val probe = MediaExtractor()
+        try {
+            probe.setDataSource(inputAudio.absolutePath)
+            for (i in 0 until probe.trackCount) {
+                val fmt = probe.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                    val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+                    val ch = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 0
+                    if ((sr == 44100 || sr == 48000) && ch in 1..2) {
+                        needsTranscode = false
+                    }
+                    break
+                }
+            }
+        } catch (_: Exception) {
+            needsTranscode = true
+        } finally {
+            try { probe.release() } catch (_: Exception) {}
+        }
+
+        if (!needsTranscode) return inputAudio
+
+        emitProgress(42, "Converting audio to AAC for Live...", forceNotif = true)
+        val outAac = File(tempDir, "live_audio.m4a")
+        val cmd = "-y -i \"${inputAudio.absolutePath}\" -vn -c:a aac -b:a 128k -ar 44100 -ac 2 \"${outAac.absolutePath}\""
+        FFmpeg.getInstance().execute(cmd)
+        if (!outAac.exists() || outAac.length() == 0L) {
+            throw IllegalStateException("Failed to prepare AAC audio for live stream")
+        }
+        return outAac
+    }
+
+    private fun formatLiveDuration(totalSec: Int): String {
+        val m = totalSec / 60
+        val s = totalSec % 60
+        return String.format(Locale.US, "%02d:%02d", m, s)
+    }
+
+    private fun streamSnowLive720p(streamKey: String, imageFile: File, audioFile: File): Int {
+        val width = 1280
+        val height = 720
+        val fps = 24
+        val frameDurationUs = 1_000_000L / fps
+
+        val rawBitmap = BitmapFactory.decodeFile(imageFile.absolutePath)
+            ?: throw IllegalStateException("Unable to decode thumbnail image")
+        val bgBitmap = createCenterCrop720p(rawBitmap, width, height)
+        if (rawBitmap !== bgBitmap) rawBitmap.recycle()
+
+        val audioExtractor = MediaExtractor()
+        audioExtractor.setDataSource(audioFile.absolutePath)
+        var audioTrackIdx = -1
+        var audioFormat: MediaFormat? = null
+        for (i in 0 until audioExtractor.trackCount) {
+            val fmt = audioExtractor.getTrackFormat(i)
+            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (mime.startsWith("audio/")) {
+                audioTrackIdx = i
+                audioFormat = fmt
+                break
+            }
+        }
+        if (audioTrackIdx == -1 || audioFormat == null) {
+            bgBitmap.recycle()
+            audioExtractor.release()
+            throw IllegalStateException("No audio track found for live stream")
+        }
+        audioExtractor.selectTrack(audioTrackIdx)
+
+        val sampleRate = if (audioFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            audioFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        } else 44100
+        val channelCount = if (audioFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            audioFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+        } else 2
+        val durationUs = if (audioFormat.containsKey(MediaFormat.KEY_DURATION)) {
+            audioFormat.getLong(MediaFormat.KEY_DURATION).coerceAtLeast(1_000_000L)
+        } else {
+            180_000_000L
+        }
+        val totalFrames = ((durationUs / 1_000_000.0) * fps).toInt().coerceAtLeast(fps)
+        val totalSec = (durationUs / 1_000_000L).toInt().coerceAtLeast(1)
+
+        val connectLatch = CountDownLatch(1)
+        val connectErrorRef = AtomicReference<String?>(null)
+        @Volatile var streamLost = false
+        @Volatile var liveBitrateKbps = 0L
+
+        val connectChecker = object : ConnectChecker {
+            override fun onConnectionStarted(url: String) {}
+            override fun onConnectionSuccess() {
+                connectLatch.countDown()
+            }
+            override fun onNewBitrate(bitrate: Long) {
+                liveBitrateKbps = bitrate / 1000L
+            }
+            override fun onConnectionFailed(reason: String) {
+                connectErrorRef.compareAndSet(null, reason)
+                streamLost = true
+                connectLatch.countDown()
+            }
+            override fun onDisconnect() {
+                streamLost = true
+                connectLatch.countDown()
+            }
+            override fun onAuthError() {
+                connectErrorRef.compareAndSet(null, "Invalid Stream Key (Auth Error)")
+                streamLost = true
+                connectLatch.countDown()
+            }
+            override fun onAuthSuccess() {}
+        }
+
+        val rtmpClient = RtmpClient(connectChecker)
+        rtmpClient.setAudioInfo(sampleRate, channelCount > 1)
+        rtmpClient.setVideoResolution(width, height)
+        rtmpClient.setFps(fps)
+
+        emitProgress(45, "Connecting to YouTube Live...", forceNotif = true)
+        rtmpClient.connect("rtmp://a.rtmp.youtube.com/live2/$streamKey")
+        val connectedInTime = connectLatch.await(15, TimeUnit.SECONDS)
+        val connErr = connectErrorRef.get()
+        if (connErr != null) {
+            bgBitmap.recycle()
+            audioExtractor.release()
+            try { rtmpClient.disconnect() } catch (_: Exception) {}
+            throw IllegalStateException(connErr)
+        }
+        if (!connectedInTime || streamLost) {
+            bgBitmap.recycle()
+            audioExtractor.release()
+            try { rtmpClient.disconnect() } catch (_: Exception) {}
+            throw IllegalStateException("Could not connect to YouTube RTMP server")
+        }
+
+        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+        }
+
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val inputSurface = encoder.createInputSurface()
+        encoder.start()
+
+        val bufferInfo = MediaCodec.BufferInfo()
+        val audioBuf = ByteBuffer.allocateDirect(64 * 1024)
+        val audioInfo = MediaCodec.BufferInfo()
+        var videoInfoSent = false
+        var lastStreamedSec = 0
+
+        val rng = Random(System.currentTimeMillis())
+        val flakes = Array(110) {
+            SnowFlake(
+                x = rng.nextFloat() * width,
+                y = rng.nextFloat() * height,
+                radius = 1.8f + rng.nextFloat() * 4.5f,
+                speedY = 2.0f + rng.nextFloat() * 4.5f,
+                swayAmp = 0.4f + rng.nextFloat() * 1.4f,
+                phase = rng.nextFloat() * 6.28f,
+                alpha = 110 + rng.nextInt(135)
+            )
+        }
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+        val dstRect = Rect(0, 0, width, height)
+
+        fun drainLiveEncoder(ptsUs: Long) {
+            while (true) {
+                val outIndex = encoder.dequeueOutputBuffer(bufferInfo, 0L)
+                when {
+                    outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                    outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val outFmt = encoder.outputFormat
+                        val sps = outFmt.getByteBuffer("csd-0")
+                        val pps = outFmt.getByteBuffer("csd-1")
+                        if (sps != null && !videoInfoSent) {
+                            rtmpClient.setVideoInfo(sps, pps, null)
+                            videoInfoSent = true
+                        }
+                    }
+                    outIndex >= 0 -> {
+                        val encodedData = encoder.getOutputBuffer(outIndex)
+                        if (encodedData != null && bufferInfo.size > 0) {
+                            if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && videoInfoSent) {
+                                encodedData.position(bufferInfo.offset)
+                                encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                                bufferInfo.presentationTimeUs = ptsUs
+                                rtmpClient.sendVideo(encodedData, bufferInfo)
+                            }
+                        }
+                        encoder.releaseOutputBuffer(outIndex, false)
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                    }
+                }
+            }
+        }
+
+        try {
+            val streamStartNs = System.nanoTime()
+            var lastUi = 0L
+
+            for (frame in 0 until totalFrames) {
+                if (cancelRequested) throw DownloadCancelledException()
+                if (streamLost) throw IllegalStateException(connectErrorRef.get() ?: "Stream disconnected")
+
+                val ptsUs = frame * frameDurationUs
+                val targetNs = streamStartNs + ptsUs * 1000L
+                val sleepMs = (targetNs - System.nanoTime()) / 1_000_000L
+                if (sleepMs > 2L) {
+                    Thread.sleep(sleepMs)
+                }
+
+                val canvas: Canvas = inputSurface.lockHardwareCanvas()
+                try {
+                    canvas.drawBitmap(bgBitmap, null, dstRect, null)
+                    val tSec = frame / fps.toFloat()
+                    for (flake in flakes) {
+                        flake.y += flake.speedY
+                        flake.x += sin((tSec * 2.0f + flake.phase).toDouble()).toFloat() * flake.swayAmp
+                        if (flake.y > height + 10f) {
+                            flake.y = -10f
+                            flake.x = rng.nextFloat() * width
+                        }
+                        if (flake.x < -10f) flake.x = width + 10f
+                        if (flake.x > width + 10f) flake.x = -10f
+                        paint.alpha = flake.alpha
+                        canvas.drawCircle(flake.x, flake.y, flake.radius, paint)
+                    }
+                } finally {
+                    inputSurface.unlockCanvasAndPost(canvas)
+                }
+
+                drainLiveEncoder(ptsUs)
+
+                while (true) {
+                    val sampleTime = audioExtractor.sampleTime
+                    if (sampleTime < 0 || sampleTime > ptsUs) break
+                    audioBuf.clear()
+                    val sampleSize = audioExtractor.readSampleData(audioBuf, 0)
+                    if (sampleSize < 0) break
+                    audioBuf.position(0)
+                    audioBuf.limit(sampleSize)
+                    audioInfo.set(0, sampleSize, sampleTime, audioExtractor.sampleFlags)
+                    rtmpClient.sendAudio(audioBuf, audioInfo)
+                    audioExtractor.advance()
+                }
+
+                lastStreamedSec = (ptsUs / 1_000_000L).toInt()
+                val now = System.currentTimeMillis()
+                if (now - lastUi >= 1000L) {
+                    lastUi = now
+                    val pct = 45 + ((frame * 55) / totalFrames)
+                    val bitrateStr = if (liveBitrateKbps > 0) " • ${liveBitrateKbps} kbps" else ""
+                    emitProgress(
+                        pct,
+                        "LIVE ${formatLiveDuration(lastStreamedSec)} / ${formatLiveDuration(totalSec)}$bitrateStr",
+                        forceNotif = true
+                    )
+                }
+            }
+            return totalSec
+        } finally {
+            bgBitmap.recycle()
+            try { encoder.stop() } catch (_: Exception) {}
+            try { encoder.release() } catch (_: Exception) {}
+            try { inputSurface.release() } catch (_: Exception) {}
+            try { audioExtractor.release() } catch (_: Exception) {}
+            try { rtmpClient.disconnect() } catch (_: Exception) {}
+        }
+    }
 
     private fun runMShortsTask(shortsUrl: String, styleIdx: Int, muteAudio: Boolean) {
         workerExecutor.execute {
