@@ -61,6 +61,7 @@ import kotlin.random.Random
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -1563,12 +1564,152 @@ class DownloadService : Service() {
 
         emitProgress(42, "Converting audio to AAC for Live...", forceNotif = true)
         val outAac = File(tempDir, "live_audio.m4a")
-        val cmd = "-y -i \"${inputAudio.absolutePath}\" -vn -c:a aac -b:a 128k -ar 44100 -ac 2 \"${outAac.absolutePath}\""
-        FFmpeg.getInstance().execute(cmd)
+        transcodeAudioToAac(inputAudio, outAac)
         if (!outAac.exists() || outAac.length() == 0L) {
             throw IllegalStateException("Failed to prepare AAC audio for live stream")
         }
         return outAac
+    }
+
+    private fun transcodeAudioToAac(inputFile: File, outM4a: File) {
+        val extractor = MediaExtractor()
+        extractor.setDataSource(inputFile.absolutePath)
+        var trackIdx = -1
+        var inFmt: MediaFormat? = null
+        for (i in 0 until extractor.trackCount) {
+            val fmt = extractor.getTrackFormat(i)
+            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (mime.startsWith("audio/")) {
+                trackIdx = i
+                inFmt = fmt
+                break
+            }
+        }
+        if (trackIdx == -1 || inFmt == null) {
+            extractor.release()
+            throw IllegalStateException("No audio track found in file")
+        }
+        extractor.selectTrack(trackIdx)
+
+        val inMime = inFmt.getString(MediaFormat.KEY_MIME)!!
+        val sampleRate = if (inFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            inFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        } else 44100
+        val channelCount = if (inFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            inFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceIn(1, 2)
+        } else 2
+
+        val decoder = MediaCodec.createDecoderByType(inMime)
+        decoder.configure(inFmt, null, null, 0)
+        decoder.start()
+
+        val aacFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
+        }
+        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        encoder.configure(aacFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        encoder.start()
+
+        val muxer = MediaMuxer(outM4a.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var muxerTrack = -1
+        var muxerStarted = false
+
+        val decInfo = MediaCodec.BufferInfo()
+        val encInfo = MediaCodec.BufferInfo()
+        var extractorDone = false
+        var decoderDone = false
+        var encoderDone = false
+
+        try {
+            while (!encoderDone) {
+                if (cancelRequested) throw DownloadCancelledException()
+
+                if (!extractorDone) {
+                    val inIdx = decoder.dequeueInputBuffer(5_000L)
+                    if (inIdx >= 0) {
+                        val buf = decoder.getInputBuffer(inIdx)!!
+                        val size = extractor.readSampleData(buf, 0)
+                        if (size < 0) {
+                            decoder.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            extractorDone = true
+                        } else {
+                            decoder.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+
+                if (!decoderDone) {
+                    val decOutIdx = decoder.dequeueOutputBuffer(decInfo, 5_000L)
+                    if (decOutIdx >= 0) {
+                        val pcmBuf = decoder.getOutputBuffer(decOutIdx)
+                        val isEos = (decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        if (pcmBuf != null && decInfo.size > 0) {
+                            pcmBuf.position(decInfo.offset)
+                            pcmBuf.limit(decInfo.offset + decInfo.size)
+                            var remaining = decInfo.size
+                            var offset = decInfo.offset
+                            while (remaining > 0) {
+                                val encInIdx = encoder.dequeueInputBuffer(10_000L)
+                                if (encInIdx >= 0) {
+                                    val encInBuf = encoder.getInputBuffer(encInIdx)!!
+                                    val chunk = minOf(remaining, encInBuf.capacity())
+                                    encInBuf.clear()
+                                    pcmBuf.position(offset)
+                                    pcmBuf.limit(offset + chunk)
+                                    encInBuf.put(pcmBuf)
+                                    encoder.queueInputBuffer(encInIdx, 0, chunk, decInfo.presentationTimeUs, 0)
+                                    offset += chunk
+                                    remaining -= chunk
+                                }
+                            }
+                        }
+                        decoder.releaseOutputBuffer(decOutIdx, false)
+                        if (isEos) {
+                            val encInIdx = encoder.dequeueInputBuffer(10_000L)
+                            if (encInIdx >= 0) {
+                                encoder.queueInputBuffer(encInIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            }
+                            decoderDone = true
+                        }
+                    }
+                }
+
+                while (true) {
+                    val encOutIdx = encoder.dequeueOutputBuffer(encInfo, 0L)
+                    if (encOutIdx == MediaCodec.INFO_TRY_AGAIN_LATER) break
+                    if (encOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        if (!muxerStarted) {
+                            muxerTrack = muxer.addTrack(encoder.outputFormat)
+                            muxer.start()
+                            muxerStarted = true
+                        }
+                    } else if (encOutIdx >= 0) {
+                        val outBuf = encoder.getOutputBuffer(encOutIdx)
+                        if (outBuf != null && encInfo.size > 0 && (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
+                            outBuf.position(encInfo.offset)
+                            outBuf.limit(encInfo.offset + encInfo.size)
+                            muxer.writeSampleData(muxerTrack, outBuf, encInfo)
+                        }
+                        encoder.releaseOutputBuffer(encOutIdx, false)
+                        if ((encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            encoderDone = true
+                            break
+                        }
+                    }
+                }
+            }
+        } finally {
+            try { decoder.stop() } catch (_: Exception) {}
+            try { decoder.release() } catch (_: Exception) {}
+            try { encoder.stop() } catch (_: Exception) {}
+            try { encoder.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+            try { if (muxerStarted) muxer.stop() } catch (_: Exception) {}
+            try { muxer.release() } catch (_: Exception) {}
+        }
     }
 
     private fun formatLiveDuration(totalSec: Int): String {
@@ -1624,8 +1765,8 @@ class DownloadService : Service() {
 
         val connectLatch = CountDownLatch(1)
         val connectErrorRef = AtomicReference<String?>(null)
-        @Volatile var streamLost = false
-        @Volatile var liveBitrateKbps = 0L
+        val streamLost = AtomicBoolean(false)
+        val liveBitrateKbps = AtomicLong(0L)
 
         val connectChecker = object : ConnectChecker {
             override fun onConnectionStarted(url: String) {}
@@ -1633,20 +1774,20 @@ class DownloadService : Service() {
                 connectLatch.countDown()
             }
             override fun onNewBitrate(bitrate: Long) {
-                liveBitrateKbps = bitrate / 1000L
+                liveBitrateKbps.set(bitrate / 1000L)
             }
             override fun onConnectionFailed(reason: String) {
                 connectErrorRef.compareAndSet(null, reason)
-                streamLost = true
+                streamLost.set(true)
                 connectLatch.countDown()
             }
             override fun onDisconnect() {
-                streamLost = true
+                streamLost.set(true)
                 connectLatch.countDown()
             }
             override fun onAuthError() {
                 connectErrorRef.compareAndSet(null, "Invalid Stream Key (Auth Error)")
-                streamLost = true
+                streamLost.set(true)
                 connectLatch.countDown()
             }
             override fun onAuthSuccess() {}
@@ -1667,7 +1808,7 @@ class DownloadService : Service() {
             try { rtmpClient.disconnect() } catch (_: Exception) {}
             throw IllegalStateException(connErr)
         }
-        if (!connectedInTime || streamLost) {
+        if (!connectedInTime || streamLost.get()) {
             bgBitmap.recycle()
             audioExtractor.release()
             try { rtmpClient.disconnect() } catch (_: Exception) {}
@@ -1744,7 +1885,7 @@ class DownloadService : Service() {
 
             for (frame in 0 until totalFrames) {
                 if (cancelRequested) throw DownloadCancelledException()
-                if (streamLost) throw IllegalStateException(connectErrorRef.get() ?: "Stream disconnected")
+                if (streamLost.get()) throw IllegalStateException(connectErrorRef.get() ?: "Stream disconnected")
 
                 val ptsUs = frame * frameDurationUs
                 val targetNs = streamStartNs + ptsUs * 1000L
@@ -1793,7 +1934,8 @@ class DownloadService : Service() {
                 if (now - lastUi >= 1000L) {
                     lastUi = now
                     val pct = 45 + ((frame * 55) / totalFrames)
-                    val bitrateStr = if (liveBitrateKbps > 0) " • ${liveBitrateKbps} kbps" else ""
+                    val br = liveBitrateKbps.get()
+                    val bitrateStr = if (br > 0) " • ${br} kbps" else ""
                     emitProgress(
                         pct,
                         "LIVE ${formatLiveDuration(lastStreamedSec)} / ${formatLiveDuration(totalSec)}$bitrateStr",
