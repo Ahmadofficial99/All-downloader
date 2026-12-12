@@ -66,4 +66,7 @@ dependencies {
     // yt-dlp + FFmpeg for Android
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+
+    // RTMP client for YT Live streaming
+    implementation("com.github.pedroSG94.RootEncoder:library:2.8.2")
 }
