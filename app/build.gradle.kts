@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "com.downloader.app"
-    compileSdk = 35
+    compileSdk = 34
 
     defaultConfig {
         applicationId = "com.downloader.app"
@@ -68,5 +68,5 @@ dependencies {
     implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
     // RTMP client for YT Live streaming
-    implementation("com.github.pedroSG94.RootEncoder:library:2.8.2")
+    implementation("com.github.pedroSG94.RootEncoder:library:2.5.4")
 }
