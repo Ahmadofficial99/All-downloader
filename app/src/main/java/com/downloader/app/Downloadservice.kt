@@ -582,24 +582,33 @@ class DownloadService : Service() {
         var hasMore = true
         var batchNum = 1
         var totalDownloaded = 0
+        var resolvedUserId = ""
 
         try {
             while (hasMore) {
                 if (cancelRequested) throw DownloadCancelledException()
                 emitProgress(0, "Loading @$username (Batch $batchNum)...", forceNotif = true)
 
-                val apiUrl1 = "https://www.tikwm.com/api/user/posts?unique_id=${URLEncoder.encode(username, "UTF-8")}&count=30&cursor=$cursor"
-                val apiUrl2 = "https://www.tikwm.com/api/user/posts?unique_id=${URLEncoder.encode("@$username", "UTF-8")}&count=30&cursor=$cursor"
-                val json = try {
-                    JSONObject(httpGetText(apiUrl1))
-                } catch (_: Exception) {
-                    JSONObject(httpGetText(apiUrl2))
+                val json = fetchTikWmProfilePosts(username, resolvedUserId, cursor)
+                if (json.optInt("code", -1) != 0 && resolvedUserId.isEmpty()) {
+                    try {
+                        val infoJson = fetchTikWmJson("https://www.tikwm.com/api/user/info?unique_id=${URLEncoder.encode(username, "UTF-8")}")
+                        val uid = infoJson.optJSONObject("data")?.optJSONObject("user")?.optString("id").orEmpty()
+                        if (uid.isNotBlank()) {
+                            resolvedUserId = uid
+                        }
+                    } catch (_: Exception) {}
                 }
-                if (json.optInt("code", -1) != 0) {
-                    throw IllegalStateException(json.optString("msg", "Failed to load profile"))
+                val finalJson = if (json.optInt("code", -1) != 0 && resolvedUserId.isNotEmpty()) {
+                    fetchTikWmProfilePosts(username, resolvedUserId, cursor)
+                } else {
+                    json
+                }
+                if (finalJson.optInt("code", -1) != 0) {
+                    throw IllegalStateException(finalJson.optString("msg", "Failed to load profile"))
                 }
 
-                val data = json.getJSONObject("data")
+                val data = finalJson.getJSONObject("data")
                 val videos = data.optJSONArray("videos") ?: break
                 if (videos.length() == 0) break
 
@@ -643,12 +652,16 @@ class DownloadService : Service() {
             completeTask("Profile @$username: Saved $totalDownloaded new videos!", isError = false, progress = 100)
         } catch (e: DownloadCancelledException) {
             throw e
-        } catch (_: Exception) {
+        } catch (tikErr: Exception) {
             if (totalDownloaded > 0) {
                 completeTask("Profile @$username: Saved $totalDownloaded videos!", isError = false, progress = 100)
                 return
             }
-            downloadTikTokProfileWithYtDlp(profileUrl, username, tempDir, isAudio)
+            try {
+                downloadTikTokProfileWithYtDlp(profileUrl, username, tempDir, isAudio)
+            } catch (ytErr: Exception) {
+                throw IllegalStateException("TikWM: ${tikErr.message} | Engine: ${ytErr.message}")
+            }
         }
     }
 
@@ -743,7 +756,7 @@ class DownloadService : Service() {
             emitProgress(0, "Scanning @$username (page $pagesScanned)...", forceNotif = true)
 
             val listApi = "https://www.tikwm.com/api/user/posts?unique_id=${URLEncoder.encode(username, "UTF-8")}&count=30&cursor=$cursor"
-            val listJson = JSONObject(httpGetText(listApi))
+            val listJson = fetchTikWmJson(listApi)
             if (listJson.optInt("code", -1) != 0) break
 
             val data = listJson.getJSONObject("data")
@@ -761,7 +774,7 @@ class DownloadService : Service() {
 
             hasMore = data.optBoolean("hasMore", false)
             cursor = data.optString("cursor", "0")
-            if (hasMore && collected.size < 30) Thread.sleep(150)
+            if (hasMore && collected.size < 30) Thread.sleep(1150)
         }
 
         if (collected.isEmpty()) {
@@ -1069,6 +1082,64 @@ class DownloadService : Service() {
     private fun markDownloaded(id: String) {
         if (id.isBlank()) return
         File(filesDir, "downloaded_ids.txt").appendText("$id\n")
+    }
+
+    private fun fetchTikWmProfilePosts(username: String, userId: String, cursor: String): JSONObject {
+        val url = if (userId.isNotBlank()) {
+            "https://www.tikwm.com/api/user/posts?user_id=${URLEncoder.encode(userId, "UTF-8")}&count=30&cursor=$cursor"
+        } else {
+            "https://www.tikwm.com/api/user/posts?unique_id=${URLEncoder.encode(username, "UTF-8")}&count=30&cursor=$cursor"
+        }
+        val first = fetchTikWmJson(url)
+        if (first.optInt("code", -1) == 0 || userId.isNotBlank()) return first
+        Thread.sleep(1200)
+        val altUrl = "https://www.tikwm.com/api/user/posts?unique_id=${URLEncoder.encode("@$username", "UTF-8")}&count=30&cursor=$cursor"
+        return fetchTikWmJson(altUrl)
+    }
+
+    private fun fetchTikWmJson(urlStr: String): JSONObject {
+        var lastErr: Exception? = null
+        for (attempt in 0 until 3) {
+            if (cancelRequested) throw DownloadCancelledException()
+            try {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 12000
+                    readTimeout = 15000
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    )
+                    setRequestProperty("Accept", "application/json, text/plain, */*")
+                    setRequestProperty("Referer", "https://www.tikwm.com/")
+                    setRequestProperty("Origin", "https://www.tikwm.com")
+                }
+                val code = conn.responseCode
+                val body = try {
+                    if (code >= 400) {
+                        val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                        throw IllegalStateException("HTTP $code: ${errBody.take(120)}")
+                    }
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } finally {
+                    conn.disconnect()
+                }
+                val json = JSONObject(body)
+                if (json.optInt("code", -1) != 0) {
+                    val msg = json.optString("msg", "")
+                    if ((msg.contains("limit", true) || msg.contains("second", true) || msg.contains("busy", true)) && attempt < 2) {
+                        Thread.sleep(1500)
+                        continue
+                    }
+                }
+                return json
+            } catch (e: Exception) {
+                if (cancelRequested) throw DownloadCancelledException()
+                lastErr = e
+                if (attempt < 2) Thread.sleep(1500)
+            }
+        }
+        throw lastErr ?: IllegalStateException("TikWM request failed")
     }
 
     private fun httpGetText(urlStr: String, retries: Int = 1): String {
