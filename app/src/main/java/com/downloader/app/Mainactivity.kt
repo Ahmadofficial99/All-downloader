@@ -1,6 +1,9 @@
 package com.downloader.app
 
 import android.Manifest
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
 import android.app.AlertDialog
 import android.content.ClipboardManager
 import android.content.Context
@@ -292,8 +295,14 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         }
 
         requestNotificationPermissionIfNeeded()
+        scheduleUpdateCheckJob()
         handleShareIntent(intent)
         initEngine()
+        if (intent?.getBooleanExtra("extra_open_update", false) == true) {
+            checkForAppUpdate(silentIfLatest = false)
+        } else {
+            checkForAppUpdate(silentIfLatest = true)
+        }
 
         pasteButton.setOnClickListener {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -391,7 +400,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         popup.menu.add(0, 4, 4, "Update App (GitHub)")
         popup.setOnMenuItemClickListener { item ->
             if (item.itemId == 4) {
-                checkForAppUpdate()
+                checkForAppUpdate(silentIfLatest = false)
             } else {
                 switchMode(item.itemId)
             }
@@ -461,6 +470,9 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleShareIntent(intent)
+        if (intent.getBooleanExtra("extra_open_update", false)) {
+            checkForAppUpdate(silentIfLatest = false)
+        }
     }
 
     private fun handleShareIntent(intent: Intent?) {
@@ -956,9 +968,22 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         )
     }
 
-    private fun checkForAppUpdate() {
-        statusText.text = "Checking GitHub for latest update..."
-        Toast.makeText(this, "Checking for updates...", Toast.LENGTH_SHORT).show()
+    private fun scheduleUpdateCheckJob() {
+        try {
+            val js = getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+            val info = JobInfo.Builder(2001, ComponentName(this, UpdateCheckJobService::class.java))
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPeriodic(60 * 60 * 1000L)
+                .build()
+            js.schedule(info)
+        } catch (_: Exception) {}
+    }
+
+    private fun checkForAppUpdate(silentIfLatest: Boolean = false) {
+        if (!silentIfLatest) {
+            statusText.text = "Checking GitHub for latest update..."
+            Toast.makeText(this, "Checking for updates...", Toast.LENGTH_SHORT).show()
+        }
         updateExecutor.execute {
             try {
                 val conn = (URL("https://api.github.com/repos/Ahmadofficial99/All-downloader/releases/tags/latest")
@@ -971,9 +996,11 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                 }
                 val code = conn.responseCode
                 if (code == 404) {
-                    runOnUiThread {
-                        statusText.text = "No GitHub Release published yet."
-                        Toast.makeText(this, "No release found yet — push a build first.", Toast.LENGTH_LONG).show()
+                    if (!silentIfLatest) {
+                        runOnUiThread {
+                            statusText.text = "No GitHub Release published yet."
+                            Toast.makeText(this, "No release found yet — push a build first.", Toast.LENGTH_LONG).show()
+                        }
                     }
                     return@execute
                 }
@@ -1011,6 +1038,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
 
                 runOnUiThread {
                     if (remoteCode > currentCode) {
+                        UpdateCheckJobService.showUpdateNotification(this, remoteCode)
                         statusText.text = "Update ready: Build #$remoteCode (current #$currentCode)"
                         AlertDialog.Builder(this)
                             .setTitle("Update Available")
@@ -1020,7 +1048,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                             }
                             .setNegativeButton("Later", null)
                             .show()
-                    } else {
+                    } else if (!silentIfLatest) {
                         statusText.text = "Already on latest build (#$currentCode)"
                         AlertDialog.Builder(this)
                             .setTitle("Up to Date")
@@ -1033,9 +1061,11 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                     }
                 }
             } catch (e: Exception) {
-                runOnUiThread {
-                    statusText.text = "Update check failed: ${e.message}"
-                    Toast.makeText(this, "Update check failed: ${e.message}", Toast.LENGTH_LONG).show()
+                if (!silentIfLatest) {
+                    runOnUiThread {
+                        statusText.text = "Update check failed: ${e.message}"
+                        Toast.makeText(this, "Update check failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
