@@ -30,6 +30,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import com.yausername.ffmpeg.FFmpeg
 import com.yausername.youtubedl_android.YoutubeDL
 import java.io.File
@@ -384,8 +388,13 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         popup.menu.add(0, 1, 1, "Snow Video Maker (720p)")
         popup.menu.add(0, 2, 2, "M Shorts (Color & Hue)")
         popup.menu.add(0, 3, 3, "YT Live (720p Snow Stream)")
+        popup.menu.add(0, 4, 4, "Update App (GitHub)")
         popup.setOnMenuItemClickListener { item ->
-            switchMode(item.itemId)
+            if (item.itemId == 4) {
+                checkForAppUpdate()
+            } else {
+                switchMode(item.itemId)
+            }
             true
         }
         popup.show()
@@ -945,5 +954,151 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         dialog.window?.clearFlags(
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
         )
+    }
+
+    private fun checkForAppUpdate() {
+        statusText.text = "Checking GitHub for latest update..."
+        Toast.makeText(this, "Checking for updates...", Toast.LENGTH_SHORT).show()
+        updateExecutor.execute {
+            try {
+                val conn = (URL("https://api.github.com/repos/Ahmadofficial99/All-downloader/releases/tags/latest")
+                    .openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10000
+                    readTimeout = 12000
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "AhmadDownloader")
+                }
+                val code = conn.responseCode
+                if (code == 404) {
+                    runOnUiThread {
+                        statusText.text = "No GitHub Release published yet."
+                        Toast.makeText(this, "No release found yet — push a build first.", Toast.LENGTH_LONG).show()
+                    }
+                    return@execute
+                }
+                if (code >= 400) {
+                    throw IllegalStateException("GitHub HTTP $code")
+                }
+                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                conn.disconnect()
+
+                val body = json.optString("body", "")
+                val name = json.optString("name", "")
+                val remoteCode = Regex("versionCode=(\\d+)").find(body)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: Regex("v\\d+\\.\\d+\\.(\\d+)").find(name)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: 0L
+
+                var apkUrl = "https://github.com/Ahmadofficial99/All-downloader/releases/download/latest/app-debug.apk"
+                val assets = json.optJSONArray("assets")
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.getJSONObject(i)
+                        if (a.optString("name").endsWith(".apk")) {
+                            apkUrl = a.optString("browser_download_url", apkUrl)
+                            break
+                        }
+                    }
+                }
+
+                val pInfo = packageManager.getPackageInfo(packageName, 0)
+                val currentCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    pInfo.longVersionCode
+                } else {
+                    @Suppress("DEPRECATION")
+                    pInfo.versionCode.toLong()
+                }
+
+                runOnUiThread {
+                    if (remoteCode > currentCode) {
+                        statusText.text = "Update ready: Build #$remoteCode (current #$currentCode)"
+                        AlertDialog.Builder(this)
+                            .setTitle("Update Available")
+                            .setMessage("New Build #$remoteCode is ready on GitHub (current: #$currentCode). Download and install now?")
+                            .setPositiveButton("Download & Install") { _, _ ->
+                                downloadAndInstallUpdate(apkUrl)
+                            }
+                            .setNegativeButton("Later", null)
+                            .show()
+                    } else {
+                        statusText.text = "Already on latest build (#$currentCode)"
+                        AlertDialog.Builder(this)
+                            .setTitle("Up to Date")
+                            .setMessage("You already have Build #$currentCode (latest on GitHub: #$remoteCode).")
+                            .setPositiveButton("OK", null)
+                            .setNeutralButton("Reinstall Latest") { _, _ ->
+                                downloadAndInstallUpdate(apkUrl)
+                            }
+                            .show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    statusText.text = "Update check failed: ${e.message}"
+                    Toast.makeText(this, "Update check failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun downloadAndInstallUpdate(apkUrl: String) {
+        statusText.text = "Downloading update APK..."
+        progressBar.progress = 0
+        updateExecutor.execute {
+            try {
+                val apkFile = File(cacheDir, "update.apk")
+                if (apkFile.exists()) apkFile.delete()
+
+                val conn = (URL(apkUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    setRequestProperty("User-Agent", "AhmadDownloader")
+                }
+                val total = conn.contentLengthLong
+                var downloaded = 0L
+                var lastUi = 0L
+
+                conn.inputStream.use { inp ->
+                    FileOutputStream(apkFile).use { out ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val read = inp.read(buf)
+                            if (read == -1) break
+                            out.write(buf, 0, read)
+                            downloaded += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastUi >= 150) {
+                                lastUi = now
+                                val pct = if (total > 0) ((downloaded * 100) / total).toInt().coerceIn(0, 100) else 0
+                                val mbDone = String.format("%.1f", downloaded / (1024.0 * 1024.0))
+                                val mbTot = if (total > 0) String.format("%.1f", total / (1024.0 * 1024.0)) else "?"
+                                runOnUiThread {
+                                    progressBar.progress = pct
+                                    statusText.text = "Downloading update — $pct% ($mbDone / $mbTot MB)"
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+
+                runOnUiThread {
+                    progressBar.progress = 100
+                    statusText.text = "Opening installer..."
+                    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(installIntent)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    statusText.text = "Update download failed: ${e.message}"
+                    Toast.makeText(this, "Update failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 }
