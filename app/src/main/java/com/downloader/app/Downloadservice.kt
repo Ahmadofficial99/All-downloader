@@ -145,7 +145,14 @@ class DownloadService : Service() {
                 !cleanUrl.contains("vt.tiktok.com", ignoreCase = true) &&
                 !cleanUrl.contains("vm.tiktok.com", ignoreCase = true) &&
                 cleanUrl.contains("/@")
-            if (isTikTokProfile) return
+            val isYtUrl = cleanUrl.contains("youtube.com", true) || cleanUrl.contains("youtu.be", true)
+            val isYouTubePlaylist = isYtUrl && (
+                cleanUrl.contains("/playlist", ignoreCase = true) ||
+                (cleanUrl.contains("list=", ignoreCase = true) &&
+                    !cleanUrl.contains("watch?v=", ignoreCase = true) &&
+                    !cleanUrl.contains("youtu.be/", ignoreCase = true))
+            )
+            if (isTikTokProfile || isYouTubePlaylist) return
 
             val existing = cachedPrefetch
             if (existing != null &&
@@ -433,9 +440,18 @@ class DownloadService : Service() {
                         !singleUrl.contains("vm.tiktok.com", ignoreCase = true) &&
                         singleUrl.contains("/@")
 
+                    val isYouTube = singleUrl.contains("youtube.com", true) || singleUrl.contains("youtu.be", true)
+                    val isYouTubePlaylist = isYouTube && (
+                        singleUrl.contains("/playlist", ignoreCase = true) ||
+                        (singleUrl.contains("list=", ignoreCase = true) &&
+                            !singleUrl.contains("watch?v=", ignoreCase = true) &&
+                            !singleUrl.contains("youtu.be/", ignoreCase = true))
+                    )
+
                     when {
                         isTikTokProfile -> downloadTikTokProfile(singleUrl, tempDir, isAudio)
                         isTikTok && next30 -> downloadTikTokNext30(singleUrl, tempDir, isAudio)
+                        isYouTubePlaylist -> downloadYouTubePlaylist(singleUrl, tempDir, selectedQuality, isAudio)
                         else -> {
                             val file = downloadSingleItem(singleUrl, tempDir, selectedQuality, isAudio, "Video 1 / 1")
                             saveToPublicDownloads(file, isAudio)
@@ -554,6 +570,65 @@ class DownloadService : Service() {
             .setContentIntent(openPending)
             .build()
         notificationManager.notify(DONE_NOTIF_ID, notif)
+    }
+
+    private fun downloadYouTubePlaylist(
+        playlistUrl: String,
+        tempDir: File,
+        selectedQuality: String,
+        isAudio: Boolean
+    ) {
+        emitProgress(0, "Fetching YouTube playlist videos...", forceNotif = true)
+        val req = YoutubeDLRequest(playlistUrl)
+        req.addOption("--flat-playlist")
+        req.addOption("--print", "id")
+        req.addOption("--no-warnings")
+        req.addOption("--ignore-errors")
+        req.addOption("--geo-bypass")
+        req.addOption("--no-check-certificates")
+
+        val response = YoutubeDL.getInstance().execute(req, "dl_job")
+        if (cancelRequested) throw DownloadCancelledException()
+
+        val videoIds = response.out
+            .lines()
+            .map { it.trim() }
+            .filter { it.isNotBlank() && !it.startsWith("ERROR") && !it.startsWith("WARNING") && it.length in 6..20 }
+            .distinct()
+
+        if (videoIds.isEmpty()) {
+            throw IllegalStateException("No videos found in this YouTube playlist")
+        }
+
+        val total = videoIds.size
+        var saved = 0
+        var failed = 0
+
+        for ((index, vidId) in videoIds.withIndex()) {
+            if (cancelRequested) throw DownloadCancelledException()
+            val videoUrl = "https://www.youtube.com/watch?v=$vidId"
+            val label = "Playlist ${index + 1} / $total"
+            val itemDir = File(tempDir, "pl_$index").apply { mkdirs() }
+            try {
+                emitProgress(((index * 100) / total), "$label — Preparing...", forceNotif = true)
+                val file = downloadWithYtDlp(videoUrl, itemDir, selectedQuality, label)
+                if (cancelRequested) throw DownloadCancelledException()
+                saveToPublicDownloads(file, isAudio)
+                saved++
+            } catch (e: DownloadCancelledException) {
+                throw e
+            } catch (_: Exception) {
+                failed++
+            } finally {
+                itemDir.deleteRecursively()
+            }
+        }
+
+        if (saved == 0) {
+            throw IllegalStateException("Could not download any videos from playlist ($failed failed)")
+        }
+        val extra = if (failed > 0) " ($failed skipped)" else ""
+        completeTask("Playlist: Saved $saved / $total items$extra!", isError = false, progress = 100)
     }
 
     private fun downloadBulkLinks(
