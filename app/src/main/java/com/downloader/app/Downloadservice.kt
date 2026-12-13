@@ -25,6 +25,9 @@ import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.Matrix
 import android.view.Surface
+import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
@@ -1099,25 +1102,36 @@ class DownloadService : Service() {
 
     private fun fetchTikWmJson(urlStr: String): JSONObject {
         var lastErr: Exception? = null
+        val ua = "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         for (attempt in 0 until 3) {
             if (cancelRequested) throw DownloadCancelledException()
             try {
+                val cfCookie = try {
+                    CookieManager.getInstance().getCookie("https://www.tikwm.com").orEmpty()
+                } catch (_: Exception) { "" }
+
                 val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
                     connectTimeout = 12000
                     readTimeout = 15000
-                    setRequestProperty(
-                        "User-Agent",
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                    )
+                    setRequestProperty("User-Agent", ua)
                     setRequestProperty("Accept", "application/json, text/plain, */*")
                     setRequestProperty("Referer", "https://www.tikwm.com/")
                     setRequestProperty("Origin", "https://www.tikwm.com")
+                    if (cfCookie.isNotBlank()) {
+                        setRequestProperty("Cookie", cfCookie)
+                    }
                 }
                 val code = conn.responseCode
                 val body = try {
                     if (code >= 400) {
                         val errBody = conn.errorStream?.bufferedReader()?.use { it.readText() }.orEmpty()
+                        if (code == 403 || errBody.contains("Just a moment", ignoreCase = true)) {
+                            val webBody = fetchJsonViaWebView(urlStr, ua)
+                            if (webBody != null) {
+                                return JSONObject(webBody)
+                            }
+                        }
                         throw IllegalStateException("HTTP $code: ${errBody.take(120)}")
                     }
                     conn.inputStream.bufferedReader().use { it.readText() }
@@ -1140,6 +1154,66 @@ class DownloadService : Service() {
             }
         }
         throw lastErr ?: IllegalStateException("TikWM request failed")
+    }
+
+    private fun fetchJsonViaWebView(urlStr: String, userAgent: String): String? {
+        val latch = CountDownLatch(1)
+        val resultRef = AtomicReference<String?>(null)
+        val webViewRef = AtomicReference<WebView?>(null)
+
+        mainHandler.post {
+            try {
+                val cm = CookieManager.getInstance()
+                cm.setAcceptCookie(true)
+                val wv = WebView(applicationContext).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.userAgentString = userAgent
+                    webViewClient = WebViewClient()
+                }
+                cm.setAcceptThirdPartyCookies(wv, true)
+                webViewRef.set(wv)
+                wv.loadUrl(urlStr)
+
+                var checks = 0
+                val poller = object : Runnable {
+                    override fun run() {
+                        if (cancelRequested || checks >= 16) {
+                            latch.countDown()
+                            return
+                        }
+                        checks++
+                        wv.evaluateJavascript("(function(){return document.body ? document.body.innerText : '';})()") { raw ->
+                            val text = try {
+                                JSONObject("{\"v\":$raw}").optString("v", "").trim()
+                            } catch (_: Exception) { "" }
+
+                            if (text.startsWith("{") && text.endsWith("}")) {
+                                CookieManager.getInstance().flush()
+                                resultRef.set(text)
+                                latch.countDown()
+                            } else {
+                                mainHandler.postDelayed(this, 1000L)
+                            }
+                        }
+                    }
+                }
+                mainHandler.postDelayed(poller, 1500L)
+            } catch (_: Exception) {
+                latch.countDown()
+            }
+        }
+
+        latch.await(20, TimeUnit.SECONDS)
+        mainHandler.post {
+            try {
+                webViewRef.get()?.apply {
+                    stopLoading()
+                    destroy()
+                }
+            } catch (_: Exception) {}
+        }
+        return resultRef.get()
     }
 
     private fun httpGetText(urlStr: String, retries: Int = 1): String {
