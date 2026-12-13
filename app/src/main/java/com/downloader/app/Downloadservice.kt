@@ -913,7 +913,7 @@ class DownloadService : Service() {
         val strategies = if (isYouTube) {
             listOf("android_vr", "web_safari,mweb", "ios")
         } else {
-            listOf("")
+            listOf("", "AUTO_FORMAT")
         }
 
         val cookiesFile = File(filesDir, "cookies.txt")
@@ -946,11 +946,18 @@ class DownloadService : Service() {
                     request.addOption("--cookies", cookiesFile.absolutePath)
                 }
 
-                if (client.isNotEmpty()) {
+                if (client.isNotEmpty() && client != "AUTO_FORMAT") {
                     request.addOption("--extractor-args", "youtube:player_client=$client")
                 }
 
-                when (selectedQuality) {
+                if (client == "AUTO_FORMAT") {
+                    if (selectedQuality == "Audio Only (MP3)") {
+                        request.addOption("-x")
+                        request.addOption("--audio-format", "mp3")
+                    } else {
+                        request.addOption("--merge-output-format", "mp4")
+                    }
+                } else when (selectedQuality) {
                     "Fastest (Auto HD)" -> {
                         request.addOption("-f", "22/18/best[ext=mp4]/best")
                     }
@@ -974,7 +981,7 @@ class DownloadService : Service() {
                         val fmt = if (isYouTube && idx == strategies.lastIndex) {
                             "18/best[ext=mp4]/best"
                         } else {
-                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
+                            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
                         }
                         request.addOption("-f", fmt)
                         request.addOption("--merge-output-format", "mp4")
@@ -1005,7 +1012,52 @@ class DownloadService : Service() {
                 lastError = e
             }
         }
+        val isPinterest = url.contains("pinterest.com", true) || url.contains("pin.it", true)
+        if (isPinterest) {
+            try {
+                val pinFile = downloadPinterestFallback(url, tempDir, label)
+                if (pinFile != null) return pinFile
+            } catch (e: Exception) {
+                if (cancelRequested) throw DownloadCancelledException()
+                lastError = e
+            }
+        }
         throw lastError ?: IllegalStateException("No output file produced")
+    }
+
+    private fun downloadPinterestFallback(url: String, tempDir: File, label: String): File? {
+        emitProgress(5, "$label — Checking Pinterest media...", forceNotif = true)
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 12000
+            readTimeout = 15000
+            setRequestProperty(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+        }
+        val html = conn.inputStream.bufferedReader().use { it.readText() }
+        val videoMatch = Regex("""https://v\d*\.pinimg\.com/videos/[^"'\s<>]+\.mp4""").find(html)
+            ?: Regex("""<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
+                ?.groupValues?.getOrNull(1)?.let { Regex(""".*""").find(it) }
+        val videoUrl = videoMatch?.value?.replace("\u002F", "/")
+        if (!videoUrl.isNullOrBlank() && videoUrl.startsWith("http")) {
+            val outFile = File(tempDir, "pinterest_${System.currentTimeMillis()}.mp4")
+            downloadDirectFile(videoUrl, outFile, label)
+            return outFile
+        }
+        val imgMatch = Regex("""https://i\.pinimg\.com/originals/[^"'\s<>]+\.(?:jpg|jpeg|png|webp)""", RegexOption.IGNORE_CASE).find(html)
+            ?: Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(html)
+        val imgUrl = if (imgMatch != null && imgMatch.groupValues.size > 1) imgMatch.groupValues[1] else imgMatch?.value
+        if (!imgUrl.isNullOrBlank() && imgUrl.startsWith("http")) {
+            val ext = imgUrl.substringAfterLast('.', "jpg").substringBefore('?').lowercase().let {
+                if (it in listOf("jpg", "jpeg", "png", "webp")) it else "jpg"
+            }
+            val outFile = File(tempDir, "pinterest_${System.currentTimeMillis()}.$ext")
+            downloadDirectFile(imgUrl, outFile, label)
+            return outFile
+        }
+        return null
     }
 
     private fun loadDownloadedIds(): MutableSet<String> {
@@ -1177,7 +1229,14 @@ class DownloadService : Service() {
 
     private fun saveToPublicDownloads(sourceFile: File, isAudio: Boolean) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val mimeType = if (isAudio) "audio/mpeg" else "video/mp4"
+            val lowerName = sourceFile.name.lowercase(Locale.US)
+            val mimeType = when {
+                isAudio -> "audio/mpeg"
+                lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") -> "image/jpeg"
+                lowerName.endsWith(".png") -> "image/png"
+                lowerName.endsWith(".webp") -> "image/webp"
+                else -> "video/mp4"
+            }
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, sourceFile.name)
                 put(MediaStore.Downloads.MIME_TYPE, mimeType)
