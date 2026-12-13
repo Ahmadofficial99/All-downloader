@@ -9,9 +9,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
-import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -55,10 +53,6 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private lateinit var snowSection: LinearLayout
     private lateinit var mShortsSection: LinearLayout
     private lateinit var ytLiveSection: LinearLayout
-    private lateinit var tabDownloader: TextView
-    private lateinit var tabSnow: TextView
-    private lateinit var tabMShorts: TextView
-    private lateinit var tabYtLive: TextView
 
     private lateinit var urlInput: EditText
     private lateinit var pasteButton: Button
@@ -237,7 +231,6 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        window.statusBarColor = Color.parseColor("#080D1A")
 
         menuButton = findViewById(R.id.menuButton)
         headerTitle = findViewById(R.id.headerTitle)
@@ -246,10 +239,6 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         snowSection = findViewById(R.id.snowSection)
         mShortsSection = findViewById(R.id.mShortsSection)
         ytLiveSection = findViewById(R.id.ytLiveSection)
-        tabDownloader = findViewById(R.id.tabDownloader)
-        tabSnow = findViewById(R.id.tabSnow)
-        tabMShorts = findViewById(R.id.tabMShorts)
-        tabYtLive = findViewById(R.id.tabYtLive)
 
         urlInput = findViewById(R.id.urlInput)
         pasteButton = findViewById(R.id.pasteButton)
@@ -304,11 +293,6 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         menuButton.setOnClickListener {
             showModeMenu()
         }
-        tabDownloader.setOnClickListener { switchMode(0) }
-        tabSnow.setOnClickListener { switchMode(1) }
-        tabMShorts.setOnClickListener { switchMode(2) }
-        tabYtLive.setOnClickListener { switchMode(3) }
-        updateTabStyles(0)
 
         requestNotificationPermissionIfNeeded()
         scheduleUpdateCheckJob()
@@ -425,36 +409,12 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         popup.show()
     }
 
-    private fun updateTabStyles(mode: Int) {
-        val tabs = listOf(tabDownloader, tabSnow, tabMShorts, tabYtLive)
-        val activeColors = listOf("#3B82F6", "#10B981", "#8B5CF6", "#DC2626")
-        tabs.forEachIndexed { idx, tab ->
-            if (idx == mode) {
-                tab.backgroundTintList = ColorStateList.valueOf(Color.parseColor(activeColors[idx]))
-                tab.setTextColor(Color.WHITE)
-            } else {
-                tab.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1F2A44"))
-                tab.setTextColor(Color.parseColor("#94A3B8"))
-            }
-        }
-    }
-
     private fun switchMode(mode: Int) {
         currentMode = mode
-        updateTabStyles(mode)
         downloaderSection.visibility = if (mode == 0) View.VISIBLE else View.GONE
         snowSection.visibility = if (mode == 1) View.VISIBLE else View.GONE
         mShortsSection.visibility = if (mode == 2) View.VISIBLE else View.GONE
         ytLiveSection.visibility = if (mode == 3) View.VISIBLE else View.GONE
-        val activeView = when (mode) {
-            1 -> snowSection
-            2 -> mShortsSection
-            3 -> ytLiveSection
-            else -> downloaderSection
-        }
-        activeView.alpha = 0f
-        activeView.translationY = 18f
-        activeView.animate().alpha(1f).translationY(0f).setDuration(180).start()
         when (mode) {
             1 -> {
                 headerTitle.text = "Snow Video Maker"
