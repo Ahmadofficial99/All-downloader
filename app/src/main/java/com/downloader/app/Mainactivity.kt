@@ -9,7 +9,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -53,6 +55,10 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private lateinit var snowSection: LinearLayout
     private lateinit var mShortsSection: LinearLayout
     private lateinit var ytLiveSection: LinearLayout
+    private lateinit var tabDownloader: TextView
+    private lateinit var tabSnow: TextView
+    private lateinit var tabMShorts: TextView
+    private lateinit var tabYtLive: TextView
 
     private lateinit var urlInput: EditText
     private lateinit var pasteButton: Button
@@ -231,6 +237,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        window.statusBarColor = Color.parseColor("#080D1A")
 
         menuButton = findViewById(R.id.menuButton)
         headerTitle = findViewById(R.id.headerTitle)
@@ -239,6 +246,10 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         snowSection = findViewById(R.id.snowSection)
         mShortsSection = findViewById(R.id.mShortsSection)
         ytLiveSection = findViewById(R.id.ytLiveSection)
+        tabDownloader = findViewById(R.id.tabDownloader)
+        tabSnow = findViewById(R.id.tabSnow)
+        tabMShorts = findViewById(R.id.tabMShorts)
+        tabYtLive = findViewById(R.id.tabYtLive)
 
         urlInput = findViewById(R.id.urlInput)
         pasteButton = findViewById(R.id.pasteButton)
@@ -293,6 +304,11 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         menuButton.setOnClickListener {
             showModeMenu()
         }
+        tabDownloader.setOnClickListener { switchMode(0) }
+        tabSnow.setOnClickListener { switchMode(1) }
+        tabMShorts.setOnClickListener { switchMode(2) }
+        tabYtLive.setOnClickListener { switchMode(3) }
+        updateTabStyles(0)
 
         requestNotificationPermissionIfNeeded()
         scheduleUpdateCheckJob()
@@ -409,12 +425,36 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         popup.show()
     }
 
+    private fun updateTabStyles(mode: Int) {
+        val tabs = listOf(tabDownloader, tabSnow, tabMShorts, tabYtLive)
+        val activeColors = listOf("#3B82F6", "#10B981", "#8B5CF6", "#DC2626")
+        tabs.forEachIndexed { idx, tab ->
+            if (idx == mode) {
+                tab.backgroundTintList = ColorStateList.valueOf(Color.parseColor(activeColors[idx]))
+                tab.setTextColor(Color.WHITE)
+            } else {
+                tab.backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1F2A44"))
+                tab.setTextColor(Color.parseColor("#94A3B8"))
+            }
+        }
+    }
+
     private fun switchMode(mode: Int) {
         currentMode = mode
+        updateTabStyles(mode)
         downloaderSection.visibility = if (mode == 0) View.VISIBLE else View.GONE
         snowSection.visibility = if (mode == 1) View.VISIBLE else View.GONE
         mShortsSection.visibility = if (mode == 2) View.VISIBLE else View.GONE
         ytLiveSection.visibility = if (mode == 3) View.VISIBLE else View.GONE
+        val activeView = when (mode) {
+            1 -> snowSection
+            2 -> mShortsSection
+            3 -> ytLiveSection
+            else -> downloaderSection
+        }
+        activeView.alpha = 0f
+        activeView.translationY = 18f
+        activeView.animate().alpha(1f).translationY(0f).setDuration(180).start()
         when (mode) {
             1 -> {
                 headerTitle.text = "Snow Video Maker"
@@ -986,16 +1026,20 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         }
         updateExecutor.execute {
             try {
-                val conn = (URL("https://api.github.com/repos/Ahmadofficial99/All-downloader/releases/tags/latest")
+                val conn = (URL("https://github.com/Ahmadofficial99/All-downloader/releases/tag/latest")
                     .openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
+                    instanceFollowRedirects = true
                     connectTimeout = 10000
                     readTimeout = 12000
-                    setRequestProperty("Accept", "application/vnd.github+json")
-                    setRequestProperty("User-Agent", "AhmadDownloader")
+                    setRequestProperty(
+                        "User-Agent",
+                        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                    )
                 }
                 val code = conn.responseCode
                 if (code == 404) {
+                    conn.disconnect()
                     if (!silentIfLatest) {
                         runOnUiThread {
                             statusText.text = "No GitHub Release published yet."
@@ -1005,28 +1049,17 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
                     return@execute
                 }
                 if (code >= 400) {
+                    conn.disconnect()
                     throw IllegalStateException("GitHub HTTP $code")
                 }
-                val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+                val html = conn.inputStream.bufferedReader().use { it.readText() }
                 conn.disconnect()
 
-                val body = json.optString("body", "")
-                val name = json.optString("name", "")
-                val remoteCode = Regex("versionCode=(\\d+)").find(body)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: Regex("v\\d+\\.\\d+\\.(\\d+)").find(name)?.groupValues?.get(1)?.toLongOrNull()
+                val remoteCode = Regex("versionCode=(\\d+)").find(html)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: Regex("v1\\.0\\.(\\d+)").find(html)?.groupValues?.get(1)?.toLongOrNull()
                     ?: 0L
 
-                var apkUrl = "https://github.com/Ahmadofficial99/All-downloader/releases/download/latest/app-debug.apk"
-                val assets = json.optJSONArray("assets")
-                if (assets != null) {
-                    for (i in 0 until assets.length()) {
-                        val a = assets.getJSONObject(i)
-                        if (a.optString("name").endsWith(".apk")) {
-                            apkUrl = a.optString("browser_download_url", apkUrl)
-                            break
-                        }
-                    }
-                }
+                val apkUrl = "https://github.com/Ahmadofficial99/All-downloader/releases/download/latest/app-debug.apk"
 
                 val pInfo = packageManager.getPackageInfo(packageName, 0)
                 val currentCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
