@@ -773,6 +773,7 @@ class DownloadService : Service() {
         if (isAudio) {
             request.addOption("-x")
             request.addOption("--audio-format", "mp3")
+            request.addOption("--audio-quality", "0")
         } else {
             request.addOption("-f", "best[ext=mp4]/best")
         }
@@ -1045,6 +1046,7 @@ class DownloadService : Service() {
                     if (selectedQuality == "Audio Only (MP3)") {
                         request.addOption("-x")
                         request.addOption("--audio-format", "mp3")
+                        request.addOption("--audio-quality", "0")
                     } else {
                         request.addOption("--merge-output-format", "mp4")
                     }
@@ -1055,6 +1057,7 @@ class DownloadService : Service() {
                     "Audio Only (MP3)" -> {
                         request.addOption("-x")
                         request.addOption("--audio-format", "mp3")
+                        request.addOption("--audio-quality", "0")
                     }
                     "1080p Full HD" -> {
                         request.addOption("-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best")
@@ -1546,7 +1549,8 @@ class DownloadService : Service() {
                 request.addOption("--no-warnings")
                 request.addOption("-x")
                 request.addOption("--audio-format", "m4a")
-                request.addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                request.addOption("--audio-quality", "0")
+                request.addOption("-f", "bestaudio[ext=m4a][abr>=128]/bestaudio[ext=m4a]/bestaudio/best")
                 request.addOption(
                     "--user-agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -1591,7 +1595,7 @@ class DownloadService : Service() {
     private fun renderSnowVideo720p(imageFile: File, audioFile: File, outFile: File) {
         val width = 1280
         val height = 720
-        val fps = 24
+        val fps = 30
         val frameDurationUs = 1_000_000L / fps
 
         val rawBitmap = BitmapFactory.decodeFile(imageFile.absolutePath)
@@ -1628,7 +1632,7 @@ class DownloadService : Service() {
 
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 4_500_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
         }
@@ -1884,7 +1888,7 @@ class DownloadService : Service() {
 
         val aacFmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channelCount).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 256_000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 64 * 1024)
         }
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
@@ -2000,7 +2004,7 @@ class DownloadService : Service() {
     private fun streamSnowLive720p(streamKey: String, imageFile: File, audioFile: File): Int {
         val width = 1280
         val height = 720
-        val fps = 24
+        val fps = 30
         val frameDurationUs = 1_000_000L / fps
 
         val rawBitmap = BitmapFactory.decodeFile(imageFile.absolutePath)
@@ -2096,7 +2100,7 @@ class DownloadService : Service() {
 
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, 2_500_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 3_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
         }
