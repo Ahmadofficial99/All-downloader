@@ -206,7 +206,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="16dp"
-                android:text="Thumbnail / Background Image (16:9)"
+                android:text="Thumbnail / Background Image"
                 android:textColor="#CBD5E1"
                 android:textSize="14sp"
                 android:textStyle="bold" />
@@ -229,6 +229,44 @@
                 android:text="No image selected yet"
                 android:textColor="#94A3B8"
                 android:textSize="12sp" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:text="Export Format (Aspect Ratio)"
+                android:textColor="#CBD5E1"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <RadioGroup
+                android:id="@+id/snowOrientationGroup"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <RadioButton
+                    android:id="@+id/rbSnowHorizontal"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:buttonTint="#10B981"
+                    android:checked="true"
+                    android:text="Horizontal (16:9)"
+                    android:textColor="#F8FAFC"
+                    android:textSize="13sp" />
+
+                <RadioButton
+                    android:id="@+id/rbSnowVertical"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:buttonTint="#10B981"
+                    android:text="Vertical (9:16)"
+                    android:textColor="#F8FAFC"
+                    android:textSize="13sp" />
+            </RadioGroup>
 
             <Button
                 android:id="@+id/exportSnowButton"
