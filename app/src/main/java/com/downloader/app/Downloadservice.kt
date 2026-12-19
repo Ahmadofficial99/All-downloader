@@ -100,6 +100,7 @@ class DownloadService : Service() {
         const val EXTRA_QUALITY = "extra_quality"
         const val EXTRA_NEXT30 = "extra_next30"
         const val EXTRA_IMAGE_PATH = "extra_image_path"
+        const val EXTRA_IS_VERTICAL = "extra_is_vertical"
         const val EXTRA_STYLE_INDEX = "extra_style_index"
         const val EXTRA_MUTE_AUDIO = "extra_mute_audio"
 
@@ -333,6 +334,7 @@ class DownloadService : Service() {
                 if (isDownloading) return START_NOT_STICKY
                 val songUrl = intent.getStringExtra(EXTRA_INPUT)?.trim().orEmpty()
                 val imagePath = intent.getStringExtra(EXTRA_IMAGE_PATH)?.trim().orEmpty()
+                val isVertical = intent.getBooleanExtra(EXTRA_IS_VERTICAL, false)
                 if (songUrl.isEmpty() || imagePath.isEmpty()) {
                     stopSelf()
                     return START_NOT_STICKY
@@ -351,7 +353,7 @@ class DownloadService : Service() {
                 }
 
                 emitProgress(0, "Downloading song audio...", forceNotif = true)
-                runSnowVideoTask(songUrl, imagePath)
+                runSnowVideoTask(songUrl, imagePath, isVertical)
             }
 
             ACTION_MAKE_M_SHORTS -> {
@@ -1484,7 +1486,7 @@ class DownloadService : Service() {
         }
     }
 
-    private fun runSnowVideoTask(songUrl: String, imagePath: String) {
+    private fun runSnowVideoTask(songUrl: String, imagePath: String, isVertical: Boolean = false) {
         workerExecutor.execute {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VideoDownloader::SnowRender")
@@ -1508,16 +1510,18 @@ class DownloadService : Service() {
                 val thumbFile = File(imagePath)
                 if (!thumbFile.exists()) throw IllegalStateException("Thumbnail image not found")
 
-                val outName = "SnowVideo_${System.currentTimeMillis()}.mp4"
+                val orientTag = if (isVertical) "9x16" else "16x9"
+                val orientLabel = if (isVertical) "Vertical 9:16" else "Horizontal 16:9"
+                val outName = "SnowVideo_${orientTag}_${System.currentTimeMillis()}.mp4"
                 val outFile = File(tempDir, outName)
 
-                emitProgress(40, "Rendering 720p Snow Video...", forceNotif = true)
-                renderSnowVideo720p(thumbFile, audioFile, outFile)
+                emitProgress(40, "Rendering 720p $orientLabel Snow Video...", forceNotif = true)
+                renderSnowVideo720p(thumbFile, audioFile, outFile, isVertical)
                 if (cancelRequested) throw DownloadCancelledException()
 
                 emitProgress(99, "Saving to Downloads...", forceNotif = true)
                 saveToPublicDownloads(outFile, isAudio = false)
-                completeTask("Saved 720p Snow Video: $outName", isError = false, progress = 100)
+                completeTask("Saved 720p $orientLabel Snow Video: $outName", isError = false, progress = 100)
             } catch (_: DownloadCancelledException) {
                 completeTask("Snow video cancelled.", isError = false, progress = 0)
             } catch (e: Exception) {
@@ -1592,9 +1596,9 @@ class DownloadService : Service() {
         val alpha: Int
     )
 
-    private fun renderSnowVideo720p(imageFile: File, audioFile: File, outFile: File) {
-        val width = 1280
-        val height = 720
+    private fun renderSnowVideo720p(imageFile: File, audioFile: File, outFile: File, isVertical: Boolean = false) {
+        val width = if (isVertical) 720 else 1280
+        val height = if (isVertical) 1280 else 720
         val fps = 30
         val frameDurationUs = 1_000_000L / fps
 
@@ -1726,7 +1730,7 @@ class DownloadService : Service() {
                 if (now - lastUi >= 200) {
                     lastUi = now
                     val pct = 40 + ((frame * 55) / totalFrames)
-                    emitProgress(pct, "Rendering 720p Snow Video — $pct%")
+                    emitProgress(pct, "Rendering 720p ${if (isVertical) "9:16" else "16:9"} Snow Video — $pct%")
                 }
             }
 

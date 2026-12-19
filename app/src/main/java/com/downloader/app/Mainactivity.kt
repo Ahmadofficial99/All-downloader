@@ -22,6 +22,7 @@ import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.RadioButton
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -65,6 +66,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
     private lateinit var snowPasteButton: Button
     private lateinit var pickImageButton: Button
     private lateinit var imageStatusText: TextView
+    private lateinit var rbSnowVertical: RadioButton
     private lateinit var exportSnowButton: Button
 
     private lateinit var mShortsUrlInput: EditText
@@ -251,6 +253,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
         snowPasteButton = findViewById(R.id.snowPasteButton)
         pickImageButton = findViewById(R.id.pickImageButton)
         imageStatusText = findViewById(R.id.imageStatusText)
+        rbSnowVertical = findViewById(R.id.rbSnowVertical)
         exportSnowButton = findViewById(R.id.exportSnowButton)
 
         mShortsUrlInput = findViewById(R.id.mShortsUrlInput)
@@ -635,6 +638,7 @@ class MainActivity : AppCompatActivity(), DownloadService.Listener {
             action = DownloadService.ACTION_MAKE_SNOW_VIDEO
             putExtra(DownloadService.EXTRA_INPUT, songUrl)
             putExtra(DownloadService.EXTRA_IMAGE_PATH, imagePath)
+            putExtra(DownloadService.EXTRA_IS_VERTICAL, rbSnowVertical.isChecked)
         }
         ContextCompat.startForegroundService(this, serviceIntent)
     }
